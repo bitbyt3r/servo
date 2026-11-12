@@ -2369,6 +2369,7 @@ async fn http_network_fetch(
     response.referrer_policy = request.referrer_policy;
 
     let response_body = response.body.clone();
+    let keep_body = !crate::http_cache::body_is_only_streamed(request);
 
     // We're about to spawn a future to be waited on here
     let (done_sender, done_receiver) = unbounded_channel();
@@ -2415,7 +2416,8 @@ async fn http_network_fetch(
     }
     .min(pref!(network_max_content_length) as usize);
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
-    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+    let capacity = if keep_body { prealloc_size } else { 0 };
+    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(capacity));
 
     let backpressure_state: Option<BackpressureState> =
         if let (Some(backpressure_receiver), BackpressureMode::Controlled { initial_bytes }) = (
@@ -2449,6 +2451,7 @@ async fn http_network_fetch(
             response_body,
             cancellation_listener,
             backpressure_state,
+            keep_body,
             timing_ptr2,
             #[cfg(feature = "devtools")]
             devtools_context,
@@ -2507,6 +2510,7 @@ async fn handle_response_stream(
     response_body: ServoArc<Mutex<ResponseBody>>,
     cancellation_listener: StdArc<CancellationListener>,
     mut backpressure_state: Option<BackpressureState>,
+    keep_body: bool,
     timing_ptr: ResourceFetchTimingContainer,
     #[cfg(feature = "devtools")] devtools_context: ResponseDevtoolsContext,
 ) {
@@ -2530,7 +2534,9 @@ async fn handle_response_stream(
             }
 
             if let ResponseBody::Receiving(ref mut body) = *response_body2.lock() {
-                body.extend_from_slice(&chunk);
+                if keep_body {
+                    body.extend_from_slice(&chunk);
+                }
                 let guard = backpressure_state
                     .as_mut()
                     .and_then(|s| s.guard.take());
