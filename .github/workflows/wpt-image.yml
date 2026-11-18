@@ -21,17 +21,14 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'servo/servo'
     uses: ./.github/workflows/wpt-image-build.yml
     with:
       artifact-name: wpt-image.tar.zst
 
   publish:
     needs: build
-    if: >-
-      needs.build.outputs.artifact && (github.repository_owner == 'servo') &&
-        (github.event_name == 'push' ||
-        (github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))))
+    if: ${{ github.repository == 'servo/servo' && (needs.build.outputs.artifact && (github.repository_owner == 'servo') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))))) }}
     runs-on: ubuntu-24.04
     permissions:
       packages: write

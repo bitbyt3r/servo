@@ -21,6 +21,7 @@ env:
 jobs:
   macos-wpt:
     name: WPT
+    if: github.repository == 'servo/servo'
     runs-on: ${{ inputs.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     env:
       max_chunk_id: 5
@@ -70,7 +71,7 @@ jobs:
   report-test-results:
     name: Process WPT Results
     runs-on: ubuntu-latest
-    if: ${{ always() }}
+    if: ${{ github.repository == 'servo/servo' && (always()) }}
     needs: macos-wpt
     steps:
       - name: Merge logs (filtered)
