@@ -1,9 +1,11 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+// skip-unless CARGO_FEATURE_WEBGL
+
 //
 // WebGL IDL definitions scraped from the Khronos specification:
-// https://www.khronos.org/registry/webgl/specs/latest/
+// https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7
 //
 // This IDL depends on the typed array specification defined at:
 // https://www.khronos.org/registry/typedarray/specs/latest/typedarrays.idl
@@ -519,10 +521,10 @@ interface mixin WebGL2RenderingContextOverloads
   //[Throws]
   //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
   //                   GLsizei height, GLenum format, GLenum type, GLintptr pboOffset);
-  //[Throws]
-  //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
-  //                   GLsizei height, GLenum format, GLenum type,
-  //                   TexImageSource source); // May throw DOMException
+  [Throws]
+  undefined texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                     GLsizei height, GLenum format, GLenum type,
+                     TexImageSource source); // May throw DOMException
   //[Throws]
   //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
   //                   GLsizei height, GLenum format, GLenum type, /*[AllowShared]*/ ArrayBufferView srcData,
@@ -578,7 +580,7 @@ interface mixin WebGL2RenderingContextOverloads
                   /*[AllowShared]*/ ArrayBufferView dstData, GLuint dstOffset);
 };
 
-[Exposed=Window, Func="WebGL2RenderingContext::is_webgl2_enabled"]
+[Exposed=(Window,Worker), Func="WebGL2RenderingContext::is_webgl2_enabled"]
 interface WebGL2RenderingContext
 {
 };

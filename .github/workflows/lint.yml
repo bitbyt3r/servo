@@ -12,6 +12,7 @@ jobs:
   # Runs the underlying job (“workload”) on a self-hosted runner if available,
   # with the help of a `runner-select` job and a `runner-timeout` job.
   runner-select:
+    if: github.repository == 'servo/servo'
     runs-on: ubuntu-24.04
     outputs:
       unique-id: ${{ steps.select.outputs.unique-id }}
@@ -21,7 +22,7 @@ jobs:
     steps:
       - name: Runner select
         id: select
-        uses: servo/ci-runners/actions/runner-select@f0b81b95522256c64ee207b4236ec71fc23b99a1
+        uses: servo/ci-runners/actions/runner-select@b42c96524cdd72126255602c69c4ad649c750ebf
         with:
           GITHUB_TOKEN: ${{ github.token }}
           # Before updating the GH action runner image for the nightly job, ensure
@@ -37,45 +38,25 @@ jobs:
           force-github-hosted-runner: ${{ inputs.force-github-hosted-runner }}
 
   lint:
+    if: github.repository == 'servo/servo'
     needs:
       - runner-select
     name: Lint [${{ needs.runner-select.outputs.unique-id }}]
     runs-on: ${{ needs.runner-select.outputs.selected-runner-label }}
     steps:
-      - uses: servo/ci-runners/actions/checkout@f0b81b95522256c64ee207b4236ec71fc23b99a1
+      - uses: servo/ci-runners/actions/checkout@b42c96524cdd72126255602c69c4ad649c750ebf
         with:
-          fetch-depth: 2
-
-      - name: Set LIBCLANG_PATH env # needed for bindgen in mozangle
-        if: ${{ runner.environment != 'self-hosted' }}
-        run: echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> $GITHUB_ENV
-      - name: Setup Python
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: ./.github/actions/setup-python
-      - name: Install taplo
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: baptiste0928/cargo-install@v3
-        with:
-          crate: taplo-cli
-          locked: true
-      - name: Install cargo-deny
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: baptiste0928/cargo-install@v3
-        with:
-          crate: cargo-deny
-          version: 0.19.0
-          locked: true
-      - name: Change Mirror Priorities
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: ./.github/actions/apt-mirrors
-      - name: Bootstrap dependencies
-        if: ${{ runner.environment != 'self-hosted' }}
+          # Fetch all commits, for `mach test-tidy`
+          fetch-depth: 0
+      - uses: $/.github/actions/setup-ci
         timeout-minutes: 30
-        run: |
-          sudo apt update
-          ./mach bootstrap --yes --skip-nextest
+        with:
+          llvm: true
+          lints: true
       - name: Clippy
         run: |
           ./mach clippy --locked --github-annotations -- -- --deny warnings
       - name: Tidy
+        env:
+          CI_PULL_REQUEST_BODY: ${{ github.event.pull_request.body }}
         run: ./mach test-tidy --no-progress --all --github-annotations

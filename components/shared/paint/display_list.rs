@@ -14,7 +14,8 @@ use malloc_size_of_derive::MallocSizeOf;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
-use servo_base::id::ScrollTreeNodeId;
+use servo_base::cross_process_instant::CrossProcessInstant;
+use servo_base::id::{ContainerTimingID, LCPCandidateID, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
 use style::values::specified::Overflow;
@@ -32,11 +33,15 @@ pub struct ScrollType(u8);
 
 bitflags! {
     impl ScrollType: u8 {
-        /// This node can be scrolled by input events or an input event originated this
-        /// scroll.
+        /// This node can be scrolled by mouse wheel or other non-touch input events, or
+        /// such an input event originated this scroll.
         const InputEvents = 1 << 0;
         /// This node can be scrolled by script events or script originated this scroll.
         const Script = 1 << 1;
+        /// This node can be scrolled by touch direct manipulation, or a touch event
+        /// originated this scroll. Distinct from [`Self::InputEvents`] so that `touch-action`
+        /// can restrict touch panning without affecting mouse wheel scrolling.
+        const Touch = 1 << 2;
     }
 }
 
@@ -45,7 +50,9 @@ impl From<Overflow> for ScrollType {
     fn from(overflow: Overflow) -> Self {
         match overflow {
             Overflow::Hidden => ScrollType::Script,
-            Overflow::Scroll | Overflow::Auto => ScrollType::Script | ScrollType::InputEvents,
+            Overflow::Scroll | Overflow::Auto => {
+                ScrollType::Script | ScrollType::InputEvents | ScrollType::Touch
+            },
             Overflow::Visible | Overflow::Clip => ScrollType::empty(),
         }
     }
@@ -56,6 +63,46 @@ impl From<Overflow> for ScrollType {
 pub struct AxesScrollSensitivity {
     pub x: ScrollType,
     pub y: ScrollType,
+}
+
+/// A simplified representation of the CSS `touch-action` property, used by the
+/// compositor to decide how a touch gesture may scroll a given node.
+///
+/// NOTE: Directional variants (`pan-left`/`pan-right`/...) are not supported in Stylo at all.
+/// Firefox also fails the parsing.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum TouchAction {
+    /// `touch-action: auto` (and `manipulation`, `pan-x pan-y`). The compositor
+    /// applies the scroll-chaining axis lock: lock to the dominant axis only
+    /// when the hit node cannot scroll that axis.
+    Auto,
+    /// `touch-action: pan-x`. The vertical axis is excluded from input-event
+    /// scrolling (chains to ancestor); the gesture locks to its dominant axis.
+    PanX,
+    /// `touch-action: pan-y`. The horizontal axis is excluded from input-event
+    /// scrolling (chains to ancestor); the gesture locks to its dominant axis.
+    PanY,
+    /// `touch-action: none` (and `pinch-zoom` alone). No single-finger direct
+    /// manipulation: do not scroll.
+    None,
+}
+
+impl From<style::values::specified::TouchAction> for TouchAction {
+    fn from(stylo: style::values::specified::TouchAction) -> Self {
+        use style::values::specified::TouchAction as T;
+        if stylo.contains(T::NONE) {
+            return TouchAction::None;
+        }
+        if stylo.contains(T::AUTO) || stylo.contains(T::MANIPULATION) {
+            return TouchAction::Auto;
+        }
+        match (stylo.contains(T::PAN_X), stylo.contains(T::PAN_Y)) {
+            (true, true) => TouchAction::Auto,
+            (true, false) => TouchAction::PanX,
+            (false, true) => TouchAction::PanY,
+            (false, false) => TouchAction::None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -112,24 +159,24 @@ impl StickyNodeInfo {
         // handling the bottom margin case. Note that the "don't have a sticky-top offset"
         // case includes the case where we *had* a sticky-top offset but we reduced it to
         // zero in the above block.
-        if sticky_offset.y <= 0.0 {
-            if let Some(margin) = self.margins.bottom {
-                // If sticky_offset.y is nonzero that means we must have set it
-                // in the sticky-top handling code above, so this item must have
-                // both top and bottom sticky margins. We adjust the item's rect
-                // by the top-sticky offset, and then combine any offset from
-                // the bottom-sticky calculation into sticky_offset below.
-                sticky_rect.min.y += sticky_offset.y;
-                sticky_rect.max.y += sticky_offset.y;
+        if sticky_offset.y <= 0.0 &&
+            let Some(margin) = self.margins.bottom
+        {
+            // If sticky_offset.y is nonzero that means we must have set it
+            // in the sticky-top handling code above, so this item must have
+            // both top and bottom sticky margins. We adjust the item's rect
+            // by the top-sticky offset, and then combine any offset from
+            // the bottom-sticky calculation into sticky_offset below.
+            sticky_rect.min.y += sticky_offset.y;
+            sticky_rect.max.y += sticky_offset.y;
 
-                // Same as the above case, but inverted for bottom-sticky items. Here
-                // we adjust items upwards, resulting in a negative sticky_offset.y,
-                // or reduce the already-present upward adjustment, resulting in a positive
-                // sticky_offset.y.
-                let bottom_viewport_edge = viewport_rect.max.y - margin;
-                if sticky_rect.max.y > bottom_viewport_edge {
-                    sticky_offset.y += bottom_viewport_edge - sticky_rect.max.y;
-                }
+            // Same as the above case, but inverted for bottom-sticky items. Here
+            // we adjust items upwards, resulting in a negative sticky_offset.y,
+            // or reduce the already-present upward adjustment, resulting in a positive
+            // sticky_offset.y.
+            let bottom_viewport_edge = viewport_rect.max.y - margin;
+            if sticky_rect.max.y > bottom_viewport_edge {
+                sticky_offset.y += bottom_viewport_edge - sticky_rect.max.y;
             }
         }
 
@@ -141,14 +188,14 @@ impl StickyNodeInfo {
             }
         }
 
-        if sticky_offset.x <= 0.0 {
-            if let Some(margin) = self.margins.right {
-                sticky_rect.min.x += sticky_offset.x;
-                sticky_rect.max.x += sticky_offset.x;
-                let right_viewport_edge = viewport_rect.max.x - margin;
-                if sticky_rect.max.x > right_viewport_edge {
-                    sticky_offset.x += right_viewport_edge - sticky_rect.max.x;
-                }
+        if sticky_offset.x <= 0.0 &&
+            let Some(margin) = self.margins.right
+        {
+            sticky_rect.min.x += sticky_offset.x;
+            sticky_rect.max.x += sticky_offset.x;
+            let right_viewport_edge = viewport_rect.max.x - margin;
+            if sticky_rect.max.x > right_viewport_edge {
+                sticky_offset.x += right_viewport_edge - sticky_rect.max.x;
             }
         }
 
@@ -173,6 +220,18 @@ pub struct ReferenceFrameNodeInfo {
     pub kind: ReferenceFrameKind,
 }
 
+/// Returns the minimum and maximum allowed scroll offsets for a scroll container,
+/// given its scrolling area and scrollport rectangles.
+pub fn scroll_range_for_scrolling_area_and_scrollport(
+    scrolling_area: &LayoutRect,
+    scrollport: &LayoutRect,
+) -> (LayoutVector2D, LayoutVector2D) {
+    (
+        (scrolling_area.min - scrollport.min).min(LayoutVector2D::zero()),
+        (scrolling_area.max - scrollport.max).max(LayoutVector2D::zero()),
+    )
+}
+
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
 /// as opposed to reference frames and sticky nodes which do not.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -181,14 +240,24 @@ pub struct ScrollableNodeInfo {
     /// it between successive re-layouts.
     pub external_id: ExternalScrollId,
 
-    /// The content rectangle for this scroll node;
+    /// The content rectangle for this scroll node. Also called "scrolling area"
+    /// or "scrollable overflow rectangle".
+    /// <https://www.w3.org/TR/cssom-view-1/#scrolling-area>
+    /// <https://www.w3.org/TR/css-overflow-3/#scrollable-overflow-rectangle>
     pub content_rect: LayoutRect,
 
-    /// The clip rectange for this scroll node.
+    /// The clip rectange (scrollport) for this scroll node.
+    /// <https://www.w3.org/TR/css-overflow-3/#scrollport>
     pub clip_rect: LayoutRect,
 
     /// Whether this `ScrollableNode` is sensitive to input events.
     pub scroll_sensitivity: AxesScrollSensitivity,
+
+    /// The effective `touch-action` value for this node. The sensitivity above
+    /// is already restricted accordingly (e.g. `pan-x` strips `InputEvents`
+    /// from the y axis), so this field is only consulted to decide the axis
+    /// lock policy at pan-start.
+    pub touch_action: TouchAction,
 
     /// The current offset of this scroll node.
     pub offset: LayoutVector2D,
@@ -199,6 +268,10 @@ pub struct ScrollableNodeInfo {
 }
 
 impl ScrollableNodeInfo {
+    fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+        scroll_range_for_scrolling_area_and_scrollport(&self.content_rect, &self.clip_rect)
+    }
+
     fn scroll_to_offset(
         &mut self,
         new_offset: LayoutVector2D,
@@ -210,15 +283,14 @@ impl ScrollableNodeInfo {
             return None;
         }
 
-        let scrollable_size = self.scrollable_size();
         let original_layer_scroll_offset = self.offset;
-
-        if scrollable_size.width > 0. && self.scroll_sensitivity.x.contains(context) {
-            self.offset.x = new_offset.x.clamp(0.0, scrollable_size.width);
+        let (min_scroll_range, max_scroll_range) = self.scroll_range();
+        if min_scroll_range.x != max_scroll_range.x && self.scroll_sensitivity.x.contains(context) {
+            self.offset.x = new_offset.x.clamp(min_scroll_range.x, max_scroll_range.x);
         }
 
-        if scrollable_size.height > 0. && self.scroll_sensitivity.y.contains(context) {
-            self.offset.y = new_offset.y.clamp(0.0, scrollable_size.height);
+        if min_scroll_range.y != max_scroll_range.y && self.scroll_sensitivity.y.contains(context) {
+            self.offset.y = new_offset.y.clamp(min_scroll_range.y, max_scroll_range.y);
         }
 
         if self.offset != original_layer_scroll_offset {
@@ -240,38 +312,34 @@ impl ScrollableNodeInfo {
             return None;
         }
 
+        let (min_scroll_range, max_scroll_range) = self.scroll_range();
         let delta = match scroll_location {
             ScrollLocation::Delta(delta) => delta,
             ScrollLocation::Start => {
-                if self.offset.y.round() <= 0.0 {
+                let start = min_scroll_range.y;
+                if self.offset.y.round() <= start {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = 0.0;
+                self.offset.y = start;
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
             ScrollLocation::End => {
-                let end_pos = self.scrollable_size().height;
-                if self.offset.y.round() >= end_pos {
+                let end = max_scroll_range.y;
+                if self.offset.y.round() >= end {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = end_pos;
+                self.offset.y = end;
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
         };
 
         self.scroll_to_offset(self.offset + delta, context)
-    }
-}
-
-impl ScrollableNodeInfo {
-    fn scrollable_size(&self) -> LayoutSize {
-        self.content_rect.size() - self.clip_rect.size()
     }
 }
 
@@ -513,6 +581,25 @@ impl ScrollTree {
             })
     }
 
+    /// Look up the [`TouchAction`] and the structurally scrollable axes
+    /// for the scroll node with the given [`ExternalScrollId`].
+    /// Used by the compositor at pan-start to decide the axis-lock policy.
+    pub fn touch_action_and_scrollable_axes_for(
+        &self,
+        external_id: ExternalScrollId,
+    ) -> Option<(TouchAction, bool, bool)> {
+        let node_id = self.node_with_external_scroll_node_id(external_id)?;
+        let SpatialTreeNodeInfo::Scroll(scroll_node_info) = &self.get_node(node_id).info else {
+            return None;
+        };
+        let (min_scroll_range, max_scroll_range) = scroll_node_info.scroll_range();
+        Some((
+            scroll_node_info.touch_action,
+            min_scroll_range.x != max_scroll_range.x,
+            min_scroll_range.y != max_scroll_range.y,
+        ))
+    }
+
     /// Scroll the scroll node with the given [`ExternalScrollId`] on this scroll tree. If
     /// the node cannot be scrolled, because it's already scrolled to the maximum scroll
     /// extent, try to scroll an ancestor of this node. Returns the node scrolled and the
@@ -557,19 +644,28 @@ impl ScrollTree {
 
     /// Given a set of all scroll offsets coming from the Servo renderer, update all of the offsets
     /// for nodes that actually exist in this tree.
+    ///
+    /// Returns a map of all scroll offsets which were actually set.
     pub fn set_all_scroll_offsets(
         &mut self,
         offsets: &FxHashMap<ExternalScrollId, LayoutVector2D>,
-    ) {
+    ) -> FxHashMap<ExternalScrollId, LayoutVector2D> {
+        let mut result = FxHashMap::default();
         for node in self.nodes.iter_mut() {
-            if let SpatialTreeNodeInfo::Scroll(ref mut scroll_info) = node.info {
-                if let Some(offset) = offsets.get(&scroll_info.external_id) {
-                    scroll_info.scroll_to_offset(*offset, ScrollType::Script);
-                }
+            if let SpatialTreeNodeInfo::Scroll(ref mut scroll_info) = node.info &&
+                let Some(offset) = offsets.get(&scroll_info.external_id) &&
+                let Some(result_offset) =
+                    scroll_info.scroll_to_offset(*offset, ScrollType::Script)
+            {
+                result.insert(scroll_info.external_id, result_offset);
             }
         }
 
-        self.invalidate_cached_transforms();
+        if !result.is_empty() {
+            self.invalidate_cached_transforms();
+        }
+
+        result
     }
 
     /// Set the offsets of all scrolling nodes in this tree to 0.
@@ -645,6 +741,7 @@ impl ScrollTree {
             .cumulative_sticky_offsets
     }
 
+    #[servo_tracing::instrument(name = "ScrollTree::cumulative_node_transform", skip_all)]
     fn cumulative_node_transform(
         &self,
         node_id: ScrollTreeNodeId,
@@ -659,7 +756,46 @@ impl ScrollTree {
         transforms
     }
 
+    /// This is a replication of WebRender's code for determining the transform to use for
+    /// a reference frame which takes into account perspective frames that scroll relative
+    /// to different scroll frames.
+    fn reference_frame_transform(
+        &self,
+        node: &ScrollTreeNode,
+        info: &ReferenceFrameNodeInfo,
+        cumulative_sticky_offset: LayoutVector2D,
+    ) -> FastLayoutTransform {
+        let ReferenceFrameKind::Perspective {
+            scrolling_relative_to: Some(scrolling_relative_to),
+        } = &info.kind
+        else {
+            return info.transform;
+        };
+
+        let mut scroll_offset = LayoutVector2D::zero();
+        let mut current_node = node;
+        let mut ending_cumulative_sticky_offset = LayoutVector2D::zero();
+
+        while let Some(parent_id) = current_node.parent {
+            let parent_node = self.get_node(parent_id);
+            if let SpatialTreeNodeInfo::Scroll(parent_info) = &parent_node.info {
+                if parent_info.external_id == *scrolling_relative_to {
+                    ending_cumulative_sticky_offset = self.cumulative_sticky_offsets(parent_id);
+                    break;
+                }
+                scroll_offset += parent_info.offset;
+            }
+            current_node = parent_node;
+        }
+
+        scroll_offset -= cumulative_sticky_offset - ending_cumulative_sticky_offset;
+        info.transform
+            .pre_translate(-scroll_offset)
+            .then_translate(scroll_offset)
+    }
+
     /// Traverse a scroll node to its root to calculate the transform.
+    #[servo_tracing::instrument(name = "ScrollTree::cumulative_node_transform_inner", skip_all)]
     fn cumulative_node_transform_inner(
         &self,
         node: &ScrollTreeNode,
@@ -685,9 +821,14 @@ impl ScrollTree {
                 // To apply a transformation we need to make sure the rectangle's
                 // coordinate space is the same as reference frame's coordinate space.
                 let offset = info.frame_origin_for_query.to_vector();
+                let transform = self.reference_frame_transform(
+                    node,
+                    info,
+                    parent_transforms.cumulative_sticky_offsets,
+                );
                 let node_to_parent_transform =
-                    info.transform.pre_translate(-offset).then_translate(offset);
-                let parent_to_node_transform = info.transform.inverse().map(|inverse_transform| {
+                    transform.pre_translate(-offset).then_translate(offset);
+                let parent_to_node_transform = transform.inverse().map(|inverse_transform| {
                     FastLayoutTransform::Offset(-info.origin.to_vector()).then(&inverse_transform)
                 });
                 ScrollTreeNodeTransformationCache {
@@ -734,6 +875,7 @@ impl ScrollTree {
         }
     }
 
+    #[servo_tracing::instrument(name = "ScrollTree::invalidate_cached_transforms", skip_all)]
     fn invalidate_cached_transforms(&self) {
         let Some(root_node) = self.nodes.first() else {
             return;
@@ -802,7 +944,7 @@ impl ScrollTree {
     // TODO(stevennovaryo): add information about which fragment that
     //                      defines this node.
     pub fn debug_print(&self) {
-        let mut print_tree = PrintTree::new("Scroll Tree".to_owned());
+        let mut print_tree = PrintTree::new("Scroll Tree");
 
         let adj_list = self.nodes_in_adjacency_list();
         let root_id = ScrollTreeNodeId { index: 0 };
@@ -813,12 +955,86 @@ impl ScrollTree {
     }
 }
 
+/// A bitflags set that represents the paint timing report for a display list.
+///
+/// <https://www.w3.org/TR/paint-timing/#set-of-previously-reported-paints>
+/// Note: Analogous to the document's "set of previously reported paints". It
+/// is produced by layout's `mark paint timing` as the report for the current
+/// display list. In the specification this is an ordered set of paint-type
+/// strings (`"first-paint"`,`"first-contentful-paint"`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct PaintTimingReport(u8);
+
+bitflags! {
+    impl PaintTimingReport: u8 {
+        /// Report first paint (the spec's `"first-paint"`).
+        const FirstPaint = 1 << 0;
+        /// Report first contentful paint (the spec's `"first-contentful-paint"`).
+        const FirstContentfulPaint = 1 << 1;
+    }
+}
+
+/// <https://www.w3.org/TR/paint-timing/#paint-timing-info>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct PaintTimingInfo {
+    /// <https://w3c.github.io/paint-timing/#paint-timing-info-rendering-update-end-time>
+    pub rendering_update_end_time: CrossProcessInstant,
+    /// <https://w3c.github.io/paint-timing/#paint-timing-info-implementation-defined-presentation-time>
+    pub implementation_defined_presentation_time: Option<CrossProcessInstant>,
+}
+
+impl PaintTimingInfo {
+    pub fn now() -> Self {
+        Self {
+            rendering_update_end_time: CrossProcessInstant::now(),
+            implementation_defined_presentation_time: None,
+        }
+    }
+
+    /// Return a copy of this [`PaintTimingInfo`] with its implementation-defined
+    /// presentation time set to `presentation_time`.
+    pub fn with_presentation_time(self, presentation_time: CrossProcessInstant) -> Self {
+        Self {
+            implementation_defined_presentation_time: Some(presentation_time),
+            ..self
+        }
+    }
+
+    /// <https://www.w3.org/TR/paint-timing/#dom-painttimingmixin-painttime>
+    pub fn paint_time(&self) -> CrossProcessInstant {
+        // The `paintTime` attribute's getter step is to return this's paint
+        // timing info's rendering update end time.
+        self.rendering_update_end_time
+    }
+
+    /// <https://www.w3.org/TR/paint-timing/#dom-painttimingmixin-presentationtime>
+    pub fn presentation_time(&self) -> Option<CrossProcessInstant> {
+        // The `presentationTime` attribute's getter step, if it exists, is to
+        // return this's paint timing info's implementation-defined
+        // presentation time.
+        self.implementation_defined_presentation_time
+    }
+
+    /// <https://www.w3.org/TR/paint-timing/#default-paint-timestamp>
+    pub fn default_paint_timestamp(&self) -> CrossProcessInstant {
+        // Return paintTimingInfo's implementation-defined presentation time if
+        // it is non-null, otherwise paintTimingInfo's rendering update end time.
+        self.implementation_defined_presentation_time
+            .unwrap_or(self.rendering_update_end_time)
+    }
+}
+
 /// A data structure which stores `Paint`-side information about
 /// display lists sent to `Paint`.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct PaintDisplayListInfo {
     /// The WebRender [PipelineId] of this display list.
     pub pipeline_id: PipelineId,
+
+    /// A map of `<iframe>` [`PipelineId`]s to their rectangle and containing [`ScrollTreeNodeId`].
+    /// This can be used to translate from coordinates within an `<iframe>` to root WebView
+    /// coordinates.
+    pub iframes: FxHashMap<PipelineId, (ScrollTreeNodeId, LayoutRect)>,
 
     /// The [`ViewportDetails`] that describe the viewport in the script/layout thread at
     /// the time this display list was created.
@@ -842,18 +1058,25 @@ pub struct PaintDisplayListInfo {
     /// tree.
     pub root_scroll_node_id: ScrollTreeNodeId,
 
-    /// From <https://www.w3.org/TR/paint-timing/#paintable>:
-    /// Whether the display list contains paintable items.
-    pub is_paintable: bool,
-
-    /// From <https://www.w3.org/TR/paint-timing/#contentful>:
-    /// Contentful paint i.e. whether the display list contains items of type
-    /// text, image, non-white canvas or SVG). Used by metrics.
-    pub is_contentful: bool,
-
     /// Whether the first layout or a subsequent (incremental) layout triggered this
     /// display list creation.
     pub first_reflow: bool,
+
+    /// The paint-timing report for this display list.
+    pub paint_timing_report: PaintTimingReport,
+
+    /// The [`PaintTimingInfo`] for this display list.
+    pub paint_timing_info: PaintTimingInfo,
+
+    /// New largest-contentful-paint candidate in this display list, if any.
+    /// The pair is the candidate's id and its reported area.
+    pub lcp_candidate: Option<(LCPCandidateID, usize)>,
+
+    /// The Container Timing updates produced by this display list, if any. Only the IDs
+    /// travel here: the records themselves go straight from layout to script, and paint's
+    /// sole job is to hand these IDs back once the frame has actually been composited.
+    /// <https://wicg.github.io/container-timing/>
+    pub container_timing_candidates: Vec<ContainerTimingID>,
 
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
@@ -865,7 +1088,7 @@ impl PaintDisplayListInfo {
     /// and scroll frame already added to the scroll tree.
     pub fn new(
         viewport_details: ViewportDetails,
-        content_size: LayoutSize,
+        content_rect: LayoutRect,
         pipeline_id: PipelineId,
         epoch: Epoch,
         viewport_scroll_sensitivity: AxesScrollSensitivity,
@@ -886,12 +1109,13 @@ impl PaintDisplayListInfo {
             Some(root_reference_frame_id),
             SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
                 external_id: ExternalScrollId(0, pipeline_id),
-                content_rect: LayoutRect::from_origin_and_size(LayoutPoint::zero(), content_size),
+                content_rect,
                 clip_rect: LayoutRect::from_origin_and_size(
                     LayoutPoint::zero(),
                     viewport_details.layout_size(),
                 ),
                 scroll_sensitivity: viewport_scroll_sensitivity,
+                touch_action: TouchAction::Auto,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
             }),
@@ -899,19 +1123,25 @@ impl PaintDisplayListInfo {
 
         PaintDisplayListInfo {
             pipeline_id,
+            iframes: Default::default(),
             viewport_details,
-            content_size,
+            content_size: content_rect.size(),
             epoch,
             scroll_tree,
             root_reference_frame_id,
             root_scroll_node_id,
-            is_paintable: false,
-            is_contentful: false,
             first_reflow,
+            lcp_candidate: None,
+            container_timing_candidates: Vec::new(),
+            paint_timing_report: PaintTimingReport::default(),
+            paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),
         }
     }
 
+    /// Find the [`ExternalScrollId`] of the scroll node identified by the given
+    /// [`ScrollTreeNodeId`]. This will walk up the tree to find the first inclusive
+    /// ancestor scroll node.
     pub fn external_scroll_id_for_scroll_tree_node(
         &self,
         id: ScrollTreeNodeId,

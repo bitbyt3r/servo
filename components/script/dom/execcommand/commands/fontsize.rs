@@ -14,7 +14,6 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::execcommand::basecommand::CommandName;
 use crate::dom::selection::Selection;
-use crate::script_runtime::CanGc;
 
 /// <https://w3c.github.io/editing/docs/execCommand/#legacy-font-size-for>
 pub(crate) fn legacy_font_size_for(pixel_size: f32, document: &Document) -> DOMString {
@@ -125,16 +124,16 @@ pub(crate) fn value_for_fontsize_command(
     document: &Document,
 ) -> Option<DOMString> {
     // Step 1. If the active range is null, return the empty string.
-    let selection = document.GetSelection(CanGc::from_cx(cx))?;
-    let active_range = selection.active_range()?;
+    let selection = document.GetSelection(cx)?;
+    let active_range = selection.active_range(cx)?;
     // Step 2. Let pixel size be the effective command value of the first formattable
     // node that is effectively contained in the active range, or if there is no such node,
     // the effective command value of the active range's start node,
     // in either case interpreted as a number of pixels.
     let command_value = active_range
-        .first_formattable_contained_node()
+        .first_formattable_contained_node(cx)
         .unwrap_or_else(|| active_range.start_container())
-        .effective_command_value(&CommandName::FontSize)?;
+        .effective_command_value(cx, &CommandName::FontSize)?;
     // Step 3. Return the legacy font size for pixel size.
     maybe_normalize_pixels(&command_value, document)
 }
@@ -147,8 +146,8 @@ pub(crate) fn maybe_normalize_pixels(
     command_value: &DOMString,
     document: &Document,
 ) -> Option<DOMString> {
-    if command_value.ends_with_str("px") {
-        command_value.str()[0..command_value.len() - 2]
+    if let Some(px_value) = command_value.str().strip_suffix("px") {
+        px_value
             .parse::<f32>()
             .ok()
             .map(|value| legacy_font_size_for(value, document))

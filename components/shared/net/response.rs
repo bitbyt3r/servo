@@ -46,7 +46,9 @@ pub enum TerminationReason {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum ResponseBody {
     Empty, // XXXManishearth is this necessary, or is Done(vec![]) enough?
+    #[serde(with = "serde_bytes")]
     Receiving(Vec<u8>),
+    #[serde(with = "serde_bytes")]
     Done(Vec<u8>),
 }
 
@@ -75,14 +77,6 @@ pub enum CacheState {
     Local,
     Validated,
     Partial,
-}
-
-/// [Https state](https://fetch.spec.whatwg.org/#concept-response-https-state)
-#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
-pub enum HttpsState {
-    None,
-    Deprecated,
-    Modern,
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -114,7 +108,6 @@ pub struct Response {
     #[conditional_malloc_size_of]
     pub body: Arc<Mutex<ResponseBody>>,
     pub cache_state: CacheState,
-    pub https_state: HttpsState,
     pub tls_security_info: Option<TlsSecurityInfo>,
     pub referrer: Option<ServoUrl>,
     /// <https://fetch.spec.whatwg.org/#response-redirect-taint>
@@ -154,7 +147,6 @@ impl Response {
             headers: HeaderMap::new(),
             body: Arc::new(Mutex::new(ResponseBody::Empty)),
             cache_state: CacheState::None,
-            https_state: HttpsState::None,
             tls_security_info: None,
             referrer: None,
             referrer_policy: ReferrerPolicy::EmptyString,
@@ -189,7 +181,6 @@ impl Response {
             headers: HeaderMap::new(),
             body: Arc::new(Mutex::new(ResponseBody::Empty)),
             cache_state: CacheState::None,
-            https_state: HttpsState::None,
             tls_security_info: None,
             referrer: None,
             referrer_policy: ReferrerPolicy::EmptyString,
@@ -225,13 +216,16 @@ impl Response {
     }
 
     pub fn actual_response(&self) -> &Response {
-        if self.return_internal && self.internal_response.is_some() {
-            self.internal_response.as_ref().unwrap()
-        } else {
-            self
+        match &self.internal_response {
+            Some(internal_response) if self.return_internal => internal_response,
+            _ => self,
         }
     }
 
+    #[expect(
+        clippy::unnecessary_unwrap,
+        reason = "match doesn't work, the borrow checker is overly conservative about &mut here"
+    )]
     pub fn actual_response_mut(&mut self) -> &mut Response {
         if self.return_internal && self.internal_response.is_some() {
             self.internal_response.as_mut().unwrap()
@@ -241,10 +235,9 @@ impl Response {
     }
 
     pub fn to_actual(self) -> Response {
-        if self.return_internal && self.internal_response.is_some() {
-            *self.internal_response.unwrap()
-        } else {
-            self
+        match self.internal_response {
+            Some(internal_response) if self.return_internal => *internal_response,
+            _ => self,
         }
     }
 
@@ -254,48 +247,66 @@ impl Response {
 
     /// Convert to a filtered response, of type `filter_type`.
     /// Do not use with type Error or Default
-    #[rustfmt::skip]
     pub fn to_filtered(self, filter_type: ResponseType) -> Response {
-        match filter_type {
-            ResponseType::Default |
-            ResponseType::Error(..) => panic!(),
-            _ => (),
-        }
+        assert!(!matches!(
+            filter_type,
+            ResponseType::Default | ResponseType::Error(..)
+        ));
 
-        let old_response = self.to_actual();
+        let mut old_response = self.to_actual();
 
         if let ResponseType::Error(e) = old_response.response_type {
             return Response::network_error(e);
         }
 
-        let old_headers = old_response.headers.clone();
-        let exposed_headers = old_response.cors_exposed_header_name_list.clone();
+        // This is ok as we always set the `response.headers` in all branches in the following.
+        let old_headers = std::mem::take(&mut old_response.headers);
         let mut response = old_response.clone();
-        response.internal_response = Some(Box::new(old_response));
         response.response_type = filter_type;
 
         match response.response_type {
-            ResponseType::Default |
-            ResponseType::Error(..) => unreachable!(),
+            ResponseType::Default | ResponseType::Error(..) => unreachable!(),
 
             ResponseType::Basic => {
-                let headers = old_headers.iter().filter(|(name, _)| {
-                    !matches!(&*name.as_str().to_ascii_lowercase(), "set-cookie" | "set-cookie2")
-                }).map(|(n, v)| (n.clone(), v.clone())).collect();
+                let headers = old_headers
+                    .iter()
+                    .filter(|(name, _)| {
+                        let name = name.as_str();
+                        !name.eq_ignore_ascii_case("set-cookie") &&
+                            !name.eq_ignore_ascii_case("set-cookie2")
+                    })
+                    .map(|(n, v)| (n.clone(), v.clone()))
+                    .collect();
                 response.headers = headers;
             },
 
             ResponseType::Cors => {
-                let headers = old_headers.iter().filter(|(name, _)| {
-                    match &*name.as_str().to_ascii_lowercase() {
-                        "cache-control" | "content-language" | "content-length" | "content-type" |
-                        "expires" | "last-modified" | "pragma" => true,
-                        "set-cookie" | "set-cookie2" => false,
-                        header => {
-                            exposed_headers.iter().any(|h| *header == h.as_str().to_ascii_lowercase())
+                let headers = old_headers
+                    .iter()
+                    .filter(|(name, _)| {
+                        let name = name.as_str();
+                        if name.eq_ignore_ascii_case("cache-control") ||
+                            name.eq_ignore_ascii_case("content-language") ||
+                            name.eq_ignore_ascii_case("content-length") ||
+                            name.eq_ignore_ascii_case("content-type") ||
+                            name.eq_ignore_ascii_case("expires") ||
+                            name.eq_ignore_ascii_case("last-modified") ||
+                            name.eq_ignore_ascii_case("pragma")
+                        {
+                            true
+                        } else if name.eq_ignore_ascii_case("set-cookie") ||
+                            name.eq_ignore_ascii_case("set-cookie2")
+                        {
+                            false
+                        } else {
+                            response
+                                .cors_exposed_header_name_list
+                                .iter()
+                                .any(|h| h.as_str().eq_ignore_ascii_case(name))
                         }
-                    }
-                }).map(|(n, v)| (n.clone(), v.clone())).collect();
+                    })
+                    .map(|(n, v)| (n.clone(), v.clone()))
+                    .collect();
                 response.headers = headers;
             },
 
@@ -316,23 +327,27 @@ impl Response {
             },
         }
 
+        old_response.headers = old_headers;
+        response.internal_response = Some(Box::new(old_response));
+
         response
     }
 
     pub fn metadata(&self) -> Result<FetchMetadata, NetworkError> {
+        // TODO: Clean this up by only constructing necessary fields.
         fn init_metadata(response: &Response, url: &ServoUrl) -> Metadata {
             let mut metadata = Metadata::default(url.clone());
             metadata.set_content_type(extract_mime_type_as_mime(&response.headers).as_ref());
             metadata.location_url.clone_from(&response.location_url);
             metadata.headers = Some(Serde(response.headers.clone()));
             metadata.status.clone_from(&response.status);
-            metadata.https_state = response.https_state;
             metadata.referrer.clone_from(&response.referrer);
             metadata.referrer_policy = response.referrer_policy;
             metadata.redirected = response.actual_response().url_list.len() > 1;
             metadata
                 .tls_security_info
                 .clone_from(&response.tls_security_info);
+            metadata.redirect_taint = response.redirect_taint;
             metadata
         }
 
@@ -340,8 +355,9 @@ impl Response {
             return Err(error.clone());
         }
 
+        // `url`` is only Some for Basic and Cors, not for Opaque and OpaqueRedirect.
+        // Hence, the later unwrap are fine.
         let metadata = self.url.as_ref().map(|url| init_metadata(self, url));
-
         if let Some(ref response) = self.internal_response {
             match response.url {
                 Some(ref url) => {
@@ -349,11 +365,11 @@ impl Response {
 
                     match self.response_type {
                         ResponseType::Basic => Ok(FetchMetadata::Filtered {
-                            filtered: FilteredMetadata::Basic(metadata.unwrap()),
+                            filtered: FilteredMetadata::Basic(metadata.unwrap().into()),
                             unsafe_: unsafe_metadata,
                         }),
                         ResponseType::Cors => Ok(FetchMetadata::Filtered {
-                            filtered: FilteredMetadata::Cors(metadata.unwrap()),
+                            filtered: FilteredMetadata::Cors(metadata.unwrap().into()),
                             unsafe_: unsafe_metadata,
                         }),
                         ResponseType::Default => unreachable!(),

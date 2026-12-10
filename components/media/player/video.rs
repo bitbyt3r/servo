@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 
 #[derive(Clone, MallocSizeOf)]
@@ -11,10 +12,23 @@ pub enum VideoFrameData {
     Raw(#[conditional_malloc_size_of] Arc<Vec<u8>>),
     Texture(u32),
     OESTexture(u32),
+    /// The pixels stay on the GPU: the embedder supplies them at composite
+    /// time as the texture of this WebRender external image id (see
+    /// `embedder_traits::EmbedderTextures`).  Frames like this come from an
+    /// embedder-installed video output (`servo_media_gstreamer::set_video_output`).
+    External(u64),
 }
 
-pub trait Buffer: Send + Sync {
+pub trait Buffer: Send + Sync + MallocSizeOf {
     fn to_vec(&self) -> Option<VideoFrameData>;
+
+    /// The frame's pixels in memory, read back on demand, for a frame whose
+    /// data is not raw (a frame kept on the GPU that a page draws into a
+    /// canvas): BGRA, top row first, `width * 4` bytes a row.  `None` if
+    /// the buffer cannot do that.
+    fn read_pixels(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 #[derive(Clone, MallocSizeOf)]
@@ -24,6 +38,9 @@ pub struct VideoFrame {
     data: VideoFrameData,
     #[ignore_malloc_size_of = "Difficult"]
     _buffer: Arc<dyn Buffer>,
+    /// When this frame is meant to be shown, in CLOCK_MONOTONIC nanoseconds,
+    /// if the backend knows.
+    present_at: Option<u64>,
 }
 
 impl VideoFrame {
@@ -34,7 +51,17 @@ impl VideoFrame {
             height,
             data,
             _buffer: buffer,
+            present_at: None,
         })
+    }
+
+    pub fn with_present_at(mut self, present_at: Option<u64>) -> Self {
+        self.present_at = present_at;
+        self
+    }
+
+    pub fn present_at(&self) -> Option<u64> {
+        self.present_at
     }
 
     pub fn get_width(&self) -> i32 {
@@ -69,8 +96,27 @@ impl VideoFrame {
     pub fn is_external_oes(&self) -> bool {
         matches!(self.data, VideoFrameData::OESTexture(_))
     }
+
+    /// Whether the pixels are in memory (`get_data`).
+    pub fn is_raw(&self) -> bool {
+        matches!(self.data, VideoFrameData::Raw(_))
+    }
+
+    /// The pixels of a frame that is not raw, read back on demand (see
+    /// [`Buffer::read_pixels`]).
+    pub fn read_pixels(&self) -> Option<Vec<u8>> {
+        self._buffer.read_pixels()
+    }
+
+    /// The WebRender external image id of an embedder-supplied frame.
+    pub fn external_image_id(&self) -> Option<u64> {
+        match self.data {
+            VideoFrameData::External(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
-pub trait VideoFrameRenderer: Send + 'static {
+pub trait VideoFrameRenderer: Send + MallocSizeOf + 'static {
     fn render(&mut self, frame: VideoFrame);
 }

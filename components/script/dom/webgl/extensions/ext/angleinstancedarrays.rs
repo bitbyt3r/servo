@@ -3,16 +3,17 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_canvas_traits::webgl::WebGLVersion;
 
 use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
 use crate::dom::bindings::codegen::Bindings::ANGLEInstancedArraysBinding::{
     ANGLEInstancedArraysConstants, ANGLEInstancedArraysMethods,
 };
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct ANGLEInstancedArrays {
@@ -32,11 +33,11 @@ impl ANGLEInstancedArrays {
 impl WebGLExtension for ANGLEInstancedArrays {
     type Extension = Self;
 
-    fn new(ctx: &WebGLRenderingContext, can_gc: CanGc) -> DomRoot<Self> {
+    fn new(cx: &mut JSContext, ctx: &WebGLRenderingContext) -> DomRoot<Self> {
         reflect_dom_object(
+            cx,
             Box::new(ANGLEInstancedArrays::new_inherited(ctx)),
             &*ctx.global(),
-            can_gc,
         )
     }
 
@@ -66,31 +67,41 @@ impl WebGLExtension for ANGLEInstancedArrays {
 
 impl ANGLEInstancedArraysMethods<crate::DomTypeHolder> for ANGLEInstancedArrays {
     /// <https://www.khronos.org/registry/webgl/extensions/ANGLE_instanced_arrays/>
-    fn DrawArraysInstancedANGLE(&self, mode: u32, first: i32, count: i32, primcount: i32) {
-        handle_potential_webgl_error!(
-            self.ctx,
-            self.ctx
-                .draw_arrays_instanced(mode, first, count, primcount)
-        )
+    fn DrawArraysInstancedANGLE(
+        &self,
+        cx: &mut JSContext,
+        mode: u32,
+        first: i32,
+        count: i32,
+        primcount: i32,
+    ) {
+        if let Err(error) = self
+            .ctx
+            .draw_arrays_instanced(cx, mode, first, count, primcount)
+        {
+            self.ctx.webgl_error(error);
+        }
     }
 
     /// <https://www.khronos.org/registry/webgl/extensions/ANGLE_instanced_arrays/>
     fn DrawElementsInstancedANGLE(
         &self,
+        cx: &mut JSContext,
         mode: u32,
         count: i32,
         type_: u32,
         offset: i64,
         primcount: i32,
     ) {
-        handle_potential_webgl_error!(
-            self.ctx,
-            self.ctx
-                .draw_elements_instanced(mode, count, type_, offset, primcount)
-        )
+        if let Err(error) = self
+            .ctx
+            .draw_elements_instanced(cx, mode, count, type_, offset, primcount)
+        {
+            self.ctx.webgl_error(error);
+        }
     }
 
-    fn VertexAttribDivisorANGLE(&self, index: u32, divisor: u32) {
-        self.ctx.vertex_attrib_divisor(index, divisor);
+    fn VertexAttribDivisorANGLE(&self, cx: &mut JSContext, index: u32, divisor: u32) {
+        self.ctx.vertex_attrib_divisor(cx, index, divisor);
     }
 }

@@ -14,6 +14,7 @@ name = "layout_api"
 path = "lib.rs"
 
 [dependencies]
+accesskit = { workspace = true }
 app_units = { workspace = true }
 atomic_refcell = { workspace = true }
 bitflags = { workspace = true }
@@ -22,6 +23,7 @@ euclid = { workspace = true }
 fonts = { workspace = true }
 html5ever = { workspace = true }
 libc = { workspace = true }
+log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
 net_traits = { workspace = true }
@@ -31,12 +33,20 @@ pixels = { workspace = true }
 profile_traits = { workspace = true }
 rustc-hash = { workspace = true }
 script_traits = { workspace = true }
+uuid = { workspace = true }
 selectors = { workspace = true }
 serde = { workspace = true }
 servo-background-hang-monitor-api = { workspace = true }
 servo-base = { workspace = true }
+servo-constellation-traits = { workspace = true }
 servo-url = { workspace = true }
 servo_arc = { workspace = true }
 stylo = { workspace = true }
 stylo_traits = { workspace = true }
 webrender_api = { workspace = true }
+
+[dev-dependencies]
+fonts = { workspace = true, features = ["harfrust"] }
+
+[lints]
+workspace = true

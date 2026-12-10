@@ -27,10 +27,9 @@ pub fn get_value_from_header_list(name: &str, headers: &HeaderMap) -> Option<Vec
 
 /// <https://fetch.spec.whatwg.org/#forbidden-method>
 pub fn is_forbidden_method(method: &[u8]) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_slice(),
-        b"connect" | b"trace" | b"track"
-    )
+    method.eq_ignore_ascii_case(b"connect") ||
+        method.eq_ignore_ascii_case(b"trace") ||
+        method.eq_ignore_ascii_case(b"track")
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-header-list-get-decode-split>
@@ -68,16 +67,16 @@ pub fn get_decode_and_split_header_value(value: Vec<u8>) -> Vec<String> {
 
         // Step 5.2. If position is not past the end of input and the code point
         // at position within input is U+0022 ("):
-        if let Some(&ch) = position.peek() {
-            if ch == '\u{0022}' {
-                // Step 5.2.1. Append the result of collecting an HTTP quoted string from input,
-                // given position, to temporaryValue.
-                temporary_value += &*collect_http_quoted_string(&mut position, false);
+        if let Some(&ch) = position.peek() &&
+            ch == '\u{0022}'
+        {
+            // Step 5.2.1. Append the result of collecting an HTTP quoted string from input,
+            // given position, to temporaryValue.
+            temporary_value += &*collect_http_quoted_string(&mut position, false);
 
-                // Step 5.2.2. If position is not past the end of input, then continue.
-                if position.peek().is_some() {
-                    continue;
-                }
+            // Step 5.2.2. If position is not past the end of input, then continue.
+            if position.peek().is_some() {
+                continue;
             }
         }
 
@@ -217,7 +216,7 @@ pub fn extract_mime_type_as_dataurl_mime(headers: &HeaderMap) -> Option<DataUrlM
         match DataUrlMime::from_str(header_value) {
             // > 6.2: If temporaryMimeType is failure or its essence is "*/*", then continue.
             Err(_) => continue,
-            Ok(temp_mime) => {
+            Ok(mut temp_mime) => {
                 let temp_essence = format!("{}/{}", temp_mime.type_, temp_mime.subtype);
 
                 // > 6.2: If temporaryMimeType is failure or its essence is "*/*", then
@@ -226,40 +225,27 @@ pub fn extract_mime_type_as_dataurl_mime(headers: &HeaderMap) -> Option<DataUrlM
                     continue;
                 }
 
-                // > 6.3: Set mimeType to temporaryMimeType.
-                mime_type = Some(DataUrlMime {
-                    type_: temp_mime.type_.to_string(),
-                    subtype: temp_mime.subtype.to_string(),
-                    parameters: temp_mime.parameters.clone(),
-                });
-
                 // > 6.4: If mimeType’s essence is not essence, then:
-                let temp_charset = &temp_mime.get_parameter("charset");
                 if temp_essence != essence {
                     // > 6.4.1: Set charset to null.
                     // > 6.4.2: If mimeType’s parameters["charset"] exists, then set
                     //   charset to mimeType’s parameters["charset"].
-                    charset = temp_charset.map(|c| c.to_string());
+                    charset = temp_mime.get_parameter("charset").map(ToString::to_string);
                     // > 6.4.3: Set essence to mimeType’s essence.
-                    essence = temp_essence.to_owned();
+                    essence = temp_essence;
                 } else {
                     // > 6.5: Otherwise, if mimeType’s parameters["charset"] does not exist,
                     //   and charset is non-null, set mimeType’s parameters["charset"] to charset.
-                    if temp_charset.is_none() && charset.is_some() {
-                        let DataUrlMime {
-                            type_: t,
-                            subtype: st,
-                            parameters: p,
-                        } = mime_type.unwrap();
-                        let mut params = p;
-                        params.push(("charset".to_string(), charset.clone().unwrap()));
-                        mime_type = Some(DataUrlMime {
-                            type_: t.to_string(),
-                            subtype: st.to_string(),
-                            parameters: params,
-                        })
+                    if temp_mime.get_parameter("charset").is_none() && charset.is_some() {
+                        temp_mime
+                            .parameters
+                            .push(("charset".to_string(), charset.clone().unwrap()));
                     }
                 }
+
+                // > 6.3: Set mimeType to temporaryMimeType.
+                // Deferred to here so steps 6.4 and 6.5 can use the owned value without cloning.
+                mime_type = Some(temp_mime);
             },
         }
     }
@@ -276,11 +262,7 @@ pub fn extract_mime_type(headers: &HeaderMap) -> Option<Vec<u8>> {
 pub fn extract_mime_type_as_mime(headers: &HeaderMap) -> Option<mime::Mime> {
     extract_mime_type_as_dataurl_mime(headers).and_then(|mime: DataUrlMime| {
         // Try to transform a data-url::mime::Mime into a mime::Mime
-        let mut mime_as_str = format!("{}/{}", mime.type_, mime.subtype);
-        for p in mime.parameters {
-            mime_as_str.push_str(format!("; {}={}", p.0, p.1).as_str());
-        }
-        mime_as_str.parse().ok()
+        mime.to_string().parse().ok()
     })
 }
 

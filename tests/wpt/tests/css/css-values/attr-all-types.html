@@ -163,7 +163,6 @@
     test_valid_attr('font-size', 'attr(data-foo type(<percentage>), 10px)', 'abc', '10px');
     test_valid_attr('font-size', 'attr(data-foo type(<percentage> | <length>), 10)', '10px', '10px');
     test_valid_attr('--x', 'attr(data-foo type(<percentage>), abc)', '10', 'abc');
-    test_valid_attr('--x', 'attr(data-foo type(<url>))', 'url("https://does-not-exist.test/404.png")', 'url("https://does-not-exist.test/404.png")');
 
     test_valid_attr('width', 'attr(data-foo type(<length>))', '10px', '10px');
     test_valid_attr('width', 'attr(data-foo type(<length>), red)', '10px', '10px');
@@ -181,7 +180,6 @@
 
     test_valid_attr('width', 'attr(data-foo type(invalid))', '0px', '');
     test_valid_attr('width', 'attr(data-foo type(invalid), 10px)', '0px', '10px');
-    test_invalid_attr('width', 'attr(data-foo type(invalid |), 10px)', '0px');
 
     test_valid_attr('background-color', 'attr(data-foo type(<color>)', '#ff0099aa', '#ff0099aa');
     test_valid_attr('background-color', 'attr(data-foo type(invalid | blue)', 'blue', 'blue');
@@ -205,12 +203,16 @@
     test_valid_attr('--y', 'attr(data-foo type(*))', 'var(--x, 3)', '3');
     test_valid_attr('--y', 'attr(data-foo type(*))', 'attr(data-bar, 11)', '"3"');
     test_valid_attr('--y', 'attr(data-foo type(*))', 'attr(data-bar type(<number>), 11)', '3');
+    test_valid_attr('font-size', 'attr(data-foo type(*))', 'attr(data-bar px)', '3px');
     test_valid_attr('width', 'attr(data-foo type(*))', 'attr(data-baz type(<length>), 11px)', '3px');
     test_valid_attr('--y', 'attr(data-foo type(*))', 'attr(data-bar type(<number>), 11) var(--length, 3px)', '3 10px');
     test_valid_attr('animation-name', 'attr(data-foo type(*))', 'attr(', '');
     test_valid_attr('animation-name', 'attr(data-foo type(*), anim)', 'attr(', 'anim');
 
     test_dimension_types_and_units();
+
+    test_valid_attr('width', 'attr(data-foo xx, 3px)', '10', '3px');
+    test_valid_attr('width', 'attr(data-foo xx, 3px)', '10px', '3px');
 
     test_invalid_attr('content', 'attr(data-foo string)', 'abc');
     test_invalid_attr('animation-name', 'attr(data-foo type(string))', 'abc');
@@ -237,7 +239,6 @@
     test_invalid_attr('font-size', 'attr(data-foo type(<percentage>))', 'abc');
     test_invalid_attr('font-size', 'attr(data-foo type(<percentage>))', '10% a');
     test_invalid_attr('font-size', 'attr(data-foo type(<percentage>), 10rad)', 'abc');
-    test_invalid_attr('font-size', 'attr(data-foo type(<number>) | <length>, 30px)', '10');
 
     test_invalid_attr('width', 'attr(data-foo type(<length>))', '10');
     test_invalid_attr('width', 'attr(data-foo type(<length>)+)', '10');
@@ -257,7 +258,6 @@
     test_invalid_attr('width', 'attr(data-foo px)', '10px');
     test_invalid_attr('width', 'attr(data-foo <px>)', '10');
     test_invalid_attr('width', 'attr(data-foo xx)', '10');
-    test_invalid_attr('width', 'attr(data-foo xx, 3px)', '10');
     test_invalid_attr('width', 'attr(data-foo px)', 'calc(1 + 3)');
     test_invalid_attr('width', 'attr(data-foo px)', 'var(--number)');
 
@@ -268,4 +268,9 @@
     test_invalid_attr('transition-duration', 'attr(data-foo ms)', '10px foo');
 
     test_invalid_attr('width', 'attr(())', '10px');
+    test_invalid_attr('width', 'attr(data-foo type(< length  >))', '10px');
+    test_invalid_attr('width', 'attr(data-foo type(<length> +))', '10px');
+
+    test_valid_attr("--data-foo", "attr(data-foo type(*))", "attr(data-bar number)", '3')
+    test_valid_attr("--data-foo", "attr(data-foo type(*))", "attr(data-bar %)", '3%')
 </script>

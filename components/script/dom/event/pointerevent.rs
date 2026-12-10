@@ -5,26 +5,30 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
+use embedder_traits::MouseButton;
 use euclid::Point2D;
+use js::context::JSContext;
 use js::rust::HandleObject;
 use keyboard_types::Modifiers;
+use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use script_bindings::root::DomSlice;
+use script_traits::MouseButtons;
 use style::Atom;
 use style_traits::CSSPixel;
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 use crate::dom::bindings::codegen::Bindings::PointerEventBinding::{
     PointerEventInit, PointerEventMethods,
 };
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::{EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 /// <https://w3c.github.io/pointerevents/#dom-pointerevent-pointerid>
 #[derive(Clone, Copy, MallocSizeOf, PartialEq)]
@@ -46,14 +50,14 @@ pub(crate) struct PointerEvent {
     twist: Cell<i32>,
     altitude_angle: Cell<f64>,
     azimuth_angle: Cell<f64>,
-    pointer_type: DomRefCell<DOMString>,
+    pointer_type: DomRefCell<TracedDOMString>,
     is_primary: Cell<bool>,
-    coalesced_events: DomRefCell<Vec<DomRoot<PointerEvent>>>,
-    predicted_events: DomRefCell<Vec<DomRoot<PointerEvent>>>,
+    coalesced_events: DomRefCell<Vec<Dom<PointerEvent>>>,
+    predicted_events: DomRefCell<Vec<Dom<PointerEvent>>>,
 }
 
 impl PointerEvent {
-    pub(crate) fn new_inherited() -> PointerEvent {
+    fn new_inherited() -> PointerEvent {
         PointerEvent {
             mouseevent: MouseEvent::new_inherited(),
             pointer_id: Cell::new(0),
@@ -66,32 +70,24 @@ impl PointerEvent {
             twist: Cell::new(0),
             altitude_angle: Cell::new(0.),
             azimuth_angle: Cell::new(0.),
-            pointer_type: DomRefCell::new(DOMString::new()),
+            pointer_type: DomRefCell::new(DOMString::new().traced()),
             is_primary: Cell::new(false),
             coalesced_events: DomRefCell::new(Vec::new()),
             predicted_events: DomRefCell::new(Vec::new()),
         }
     }
 
-    pub(crate) fn new_uninitialized(window: &Window, can_gc: CanGc) -> DomRoot<PointerEvent> {
-        Self::new_uninitialized_with_proto(window, None, can_gc)
-    }
-
     fn new_uninitialized_with_proto(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
     ) -> DomRoot<PointerEvent> {
-        reflect_dom_object_with_proto(
-            Box::new(PointerEvent::new_inherited()),
-            window,
-            proto,
-            can_gc,
-        )
+        reflect_dom_object_with_proto(cx, Box::new(PointerEvent::new_inherited()), window, proto)
     }
 
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         event_type: Atom,
         can_bubble: EventBubbles,
@@ -102,8 +98,8 @@ impl PointerEvent {
         client_point: Point2D<i32, CSSPixel>,
         page_point: Point2D<i32, CSSPixel>,
         modifiers: Modifiers,
-        button: i16,
-        buttons: u16,
+        button: MouseButton,
+        buttons: MouseButtons,
         related_target: Option<&EventTarget>,
         point_in_target: Option<Point2D<f32, CSSPixel>>,
         pointer_id: i32,
@@ -118,11 +114,11 @@ impl PointerEvent {
         azimuth_angle: f64,
         pointer_type: DOMString,
         is_primary: bool,
-        coalesced_events: Vec<DomRoot<PointerEvent>>,
-        predicted_events: Vec<DomRoot<PointerEvent>>,
-        can_gc: CanGc,
+        coalesced_events: &[&PointerEvent],
+        predicted_events: &[&PointerEvent],
     ) -> DomRoot<PointerEvent> {
         Self::new_with_proto(
+            cx,
             window,
             None,
             event_type,
@@ -152,12 +148,12 @@ impl PointerEvent {
             is_primary,
             coalesced_events,
             predicted_events,
-            can_gc,
         )
     }
 
     #[expect(clippy::too_many_arguments)]
     fn new_with_proto(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
         event_type: Atom,
@@ -169,8 +165,8 @@ impl PointerEvent {
         client_point: Point2D<i32, CSSPixel>,
         page_point: Point2D<i32, CSSPixel>,
         modifiers: Modifiers,
-        button: i16,
-        buttons: u16,
+        button: MouseButton,
+        buttons: MouseButtons,
         related_target: Option<&EventTarget>,
         point_in_target: Option<Point2D<f32, CSSPixel>>,
         pointer_id: i32,
@@ -185,11 +181,10 @@ impl PointerEvent {
         azimuth_angle: f64,
         pointer_type: DOMString,
         is_primary: bool,
-        coalesced_events: Vec<DomRoot<PointerEvent>>,
-        predicted_events: Vec<DomRoot<PointerEvent>>,
-        can_gc: CanGc,
+        coalesced_events: &[&PointerEvent],
+        predicted_events: &[&PointerEvent],
     ) -> DomRoot<PointerEvent> {
-        let ev = PointerEvent::new_uninitialized_with_proto(window, proto, can_gc);
+        let ev = PointerEvent::new_uninitialized_with_proto(cx, window, proto);
         ev.mouseevent.initialize_mouse_event(
             event_type,
             can_bubble,
@@ -215,10 +210,16 @@ impl PointerEvent {
         ev.twist.set(twist);
         ev.altitude_angle.set(altitude_angle);
         ev.azimuth_angle.set(azimuth_angle);
-        *ev.pointer_type.borrow_mut() = pointer_type;
+        *ev.pointer_type.safe_borrow_mut(cx.no_gc()) = pointer_type.traced();
         ev.is_primary.set(is_primary);
-        *ev.coalesced_events.borrow_mut() = coalesced_events;
-        *ev.predicted_events.borrow_mut() = predicted_events;
+        *ev.coalesced_events.safe_borrow_mut(cx.no_gc()) = coalesced_events
+            .iter()
+            .map(|&event| Dom::from_ref(event))
+            .collect();
+        *ev.predicted_events.safe_borrow_mut(cx.no_gc()) = predicted_events
+            .iter()
+            .map(|&event| Dom::from_ref(event))
+            .collect();
         ev
     }
 }
@@ -226,20 +227,21 @@ impl PointerEvent {
 impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-constructor>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         event_type: DOMString,
         init: &PointerEventInit,
     ) -> DomRoot<PointerEvent> {
         let bubbles = EventBubbles::from(init.parent.parent.parent.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.parent.parent.parent.cancelable);
-        let scroll_offset = window.scroll_offset();
+        let scroll_offset = window.scroll_offset(cx);
         let page_point = Point2D::new(
             scroll_offset.x as i32 + init.parent.clientX,
             scroll_offset.y as i32 + init.parent.clientY,
         );
         PointerEvent::new_with_proto(
+            cx,
             window,
             proto,
             event_type.into(),
@@ -251,8 +253,8 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             Point2D::new(init.parent.clientX, init.parent.clientY),
             page_point,
             init.parent.parent.modifiers(),
-            init.parent.button,
-            init.parent.buttons,
+            init.parent.button.into(),
+            MouseButtons::from_bits_retain(init.parent.buttons),
             init.parent.relatedTarget.as_deref(),
             None,
             init.pointerId,
@@ -267,9 +269,8 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             *init.azimuthAngle.unwrap_or_default(),
             init.pointerType.clone(),
             init.isPrimary,
-            init.coalescedEvents.clone(),
-            init.predictedEvents.clone(),
-            can_gc,
+            init.coalescedEvents.as_ref_slice(),
+            init.predictedEvents.as_ref_slice(),
         )
     }
 
@@ -325,7 +326,7 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-pointertype>
     fn PointerType(&self) -> DOMString {
-        self.pointer_type.borrow().clone()
+        self.pointer_type.borrow().clone().root()
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-isprimary>
@@ -335,12 +336,20 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-getcoalescedevents>
     fn GetCoalescedEvents(&self) -> Vec<DomRoot<PointerEvent>> {
-        self.coalesced_events.borrow().clone()
+        self.coalesced_events
+            .borrow()
+            .iter()
+            .map(|event| event.as_rooted())
+            .collect()
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-getpredictedevents>
     fn GetPredictedEvents(&self) -> Vec<DomRoot<PointerEvent>> {
-        self.predicted_events.borrow().clone()
+        self.predicted_events
+            .borrow()
+            .iter()
+            .map(|event| event.as_rooted())
+            .collect()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

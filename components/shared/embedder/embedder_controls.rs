@@ -44,6 +44,13 @@ pub enum EmbedderControlRequest {
     InputMethod(InputMethodRequest),
     /// Indicates that the the user has triggered the display of a context menu.
     ContextMenu(ContextMenuRequest),
+    /// Indicate that the user has hovered on the element require to show tooltip
+    Tooltip(TooltipRequest),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TooltipRequest {
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -158,9 +165,12 @@ pub struct FilePickerRequest {
     pub filter_patterns: Vec<FilterPattern>,
     pub allow_select_multiple: bool,
     pub accept_current_paths_for_testing: bool,
+    /// <https://wicg.github.io/entries-api/#html-forms>
+    /// To reflect `webkidirectory` flag.
+    pub select_directory: bool,
 }
 
-/// Response from the embedder to an [`EmbedderControlRequest`].
+/// Request to the embedder to display a control for a `<select>` element.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SelectElementRequest {
     pub options: Vec<SelectElementOptionOrOptgroup>,
@@ -168,6 +178,7 @@ pub struct SelectElementRequest {
     pub allow_select_multiple: bool,
 }
 
+/// Response from the embedder to an [`EmbedderControlRequest`].
 #[derive(Debug, Deserialize, Serialize)]
 pub enum EmbedderControlResponse {
     SelectElement(Vec<usize>),
@@ -183,8 +194,10 @@ pub struct SelectedFile {
     pub filename: PathBuf,
     pub modified: SystemTime,
     pub size: u64,
-    // https://w3c.github.io/FileAPI/#dfn-type
+    /// <https://w3c.github.io/FileAPI/#dfn-type>
     pub type_string: String,
+    /// <https://wicg.github.io/entries-api/#dom-file-webkitrelativepath>
+    pub relative_path: Option<String>,
 }
 
 /// Request from Servo to the embedder with the details of the simple dialog to be displayed.

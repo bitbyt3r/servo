@@ -3,11 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::f32;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
-use servo_media::audio::node::{AudioNodeInit, AudioNodeMessage, AudioNodeType};
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeMessage, AudioNodeType};
+use servo_media::audio::graph::NodeId;
 use servo_media::audio::panner_node::{
     DistanceModel, PannerNodeMessage, PannerNodeOptions, PanningModel,
 };
@@ -17,6 +19,7 @@ use crate::conversions::Convert;
 use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper};
 use crate::dom::audio::audioparam::AudioParam;
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+use crate::dom::audionode::UnwrappedAudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
     ChannelCountMode, ChannelInterpretation,
 };
@@ -29,10 +32,8 @@ use crate::dom::bindings::codegen::Bindings::PannerNodeBinding::{
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct PannerNode {
@@ -43,10 +44,8 @@ pub(crate) struct PannerNode {
     orientation_x: Dom<AudioParam>,
     orientation_y: Dom<AudioParam>,
     orientation_z: Dom<AudioParam>,
-    #[ignore_malloc_size_of = "servo_media"]
     #[no_trace]
     panning_model: Cell<PanningModel>,
-    #[ignore_malloc_size_of = "servo_media"]
     #[no_trace]
     distance_model: Cell<DistanceModel>,
     ref_distance: Cell<f64>,
@@ -58,23 +57,67 @@ pub(crate) struct PannerNode {
 }
 
 impl PannerNode {
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
+    fn new_inherited(
+        node_id: Option<NodeId>,
+        context: &BaseAudioContext,
+        node_options: UnwrappedAudioNodeOptions,
+        audio_params: [&AudioParam; 6],
+        options: PannerNodeOptions,
+    ) -> Self {
+        PannerNode {
+            node: AudioNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                1, // inputs
+                1, // outputs
+            ),
+            position_x: Dom::from_ref(audio_params[0]),
+            position_y: Dom::from_ref(audio_params[1]),
+            position_z: Dom::from_ref(audio_params[2]),
+            orientation_x: Dom::from_ref(audio_params[3]),
+            orientation_y: Dom::from_ref(audio_params[4]),
+            orientation_z: Dom::from_ref(audio_params[5]),
+            panning_model: Cell::new(options.panning_model),
+            distance_model: Cell::new(options.distance_model),
+            ref_distance: Cell::new(options.ref_distance),
+            max_distance: Cell::new(options.max_distance),
+            rolloff_factor: Cell::new(options.rolloff_factor),
+            cone_inner_angle: Cell::new(options.cone_inner_angle),
+            cone_outer_angle: Cell::new(options.cone_outer_angle),
+            cone_outer_gain: Cell::new(options.cone_outer_gain),
+        }
+    }
+}
+
+impl PannerNodeMethods<crate::DomTypeHolder> for PannerNode {
+    /// <https://webaudio.github.io/web-audio-api/#dom-pannernode-pannernode>
+    fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
+        proto: Option<HandleObject>,
         context: &BaseAudioContext,
         options: &PannerOptions,
-        can_gc: CanGc,
-    ) -> Fallible<PannerNode> {
+    ) -> Fallible<DomRoot<PannerNode>> {
         let node_options = options.parent.unwrap_or(
             2,
             ChannelCountMode::Clamped_max,
             ChannelInterpretation::Speakers,
         );
+        if AudioNode::channel_count_check(node_options.count) {
+            return Err(Error::NotSupported(Some(String::from(
+                "Channel count not supported",
+            ))));
+        }
         if node_options.mode == ChannelCountMode::Max {
-            return Err(Error::NotSupported(None));
+            return Err(Error::NotSupported(Some(
+                "Channel count mode cannot be \"max\"".into(),
+            )));
         }
         if node_options.count > 2 || node_options.count == 0 {
-            return Err(Error::NotSupported(None));
+            return Err(Error::NotSupported(Some(
+                "Channel count must be 1 or 2".into(),
+            )));
         }
         if *options.maxDistance <= 0. {
             return Err(Error::Range(c"maxDistance should be positive".into()));
@@ -86,145 +129,112 @@ impl PannerNode {
             return Err(Error::Range(c"rolloffFactor should be non-negative".into()));
         }
         if *options.coneOuterGain < 0. || *options.coneOuterGain > 1. {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "coneOuterGain must be between 0 and 1".into(),
+            )));
         }
         let options = options.convert();
-        let node = AudioNode::new_inherited(
-            AudioNodeInit::PannerNode(options),
-            context,
-            node_options,
-            1, // inputs
-            1, // outputs
-        )?;
-        let id = node.node_id();
+        let audio_node_init = AudioNodeInit::PannerNode(options);
+        let node_id =
+            AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context);
+
+        // <https://webaudio.github.io/web-audio-api/#dom-pannernode-positionx>
         let position_x = AudioParam::new(
+            cx,
             window,
             context,
-            id,
+            node_id,
             AudioNodeType::PannerNode,
             ParamType::Position(ParamDir::X),
             AutomationRate::A_rate,
             options.position_x, // default value
             f32::MIN,           // min value
             f32::MAX,           // max value
-            can_gc,
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-pannernode-positiony>
         let position_y = AudioParam::new(
+            cx,
             window,
             context,
-            id,
+            node_id,
             AudioNodeType::PannerNode,
             ParamType::Position(ParamDir::Y),
             AutomationRate::A_rate,
             options.position_y, // default value
             f32::MIN,           // min value
             f32::MAX,           // max value
-            can_gc,
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-pannernode-positionz>
         let position_z = AudioParam::new(
+            cx,
             window,
             context,
-            id,
+            node_id,
             AudioNodeType::PannerNode,
             ParamType::Position(ParamDir::Z),
             AutomationRate::A_rate,
             options.position_z, // default value
             f32::MIN,           // min value
             f32::MAX,           // max value
-            can_gc,
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-pannernode-orientationx>
         let orientation_x = AudioParam::new(
+            cx,
             window,
             context,
-            id,
+            node_id,
             AudioNodeType::PannerNode,
             ParamType::Orientation(ParamDir::X),
             AutomationRate::A_rate,
             options.orientation_x, // default value
             f32::MIN,              // min value
             f32::MAX,              // max value
-            can_gc,
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-pannernode-orientationy>
         let orientation_y = AudioParam::new(
+            cx,
             window,
             context,
-            id,
+            node_id,
             AudioNodeType::PannerNode,
             ParamType::Orientation(ParamDir::Y),
             AutomationRate::A_rate,
             options.orientation_y, // default value
             f32::MIN,              // min value
             f32::MAX,              // max value
-            can_gc,
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-pannernode-orientationz>
         let orientation_z = AudioParam::new(
+            cx,
             window,
             context,
-            id,
+            node_id,
             AudioNodeType::PannerNode,
             ParamType::Orientation(ParamDir::Z),
             AutomationRate::A_rate,
             options.orientation_z, // default value
             f32::MIN,              // min value
             f32::MAX,              // max value
-            can_gc,
         );
-        Ok(PannerNode {
-            node,
-            position_x: Dom::from_ref(&position_x),
-            position_y: Dom::from_ref(&position_y),
-            position_z: Dom::from_ref(&position_z),
-            orientation_x: Dom::from_ref(&orientation_x),
-            orientation_y: Dom::from_ref(&orientation_y),
-            orientation_z: Dom::from_ref(&orientation_z),
-            panning_model: Cell::new(options.panning_model),
-            distance_model: Cell::new(options.distance_model),
-            ref_distance: Cell::new(options.ref_distance),
-            max_distance: Cell::new(options.max_distance),
-            rolloff_factor: Cell::new(options.rolloff_factor),
-            cone_inner_angle: Cell::new(options.cone_inner_angle),
-            cone_outer_angle: Cell::new(options.cone_outer_angle),
-            cone_outer_gain: Cell::new(options.cone_outer_gain),
-        })
-    }
-
-    pub(crate) fn new(
-        window: &Window,
-        context: &BaseAudioContext,
-        options: &PannerOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<PannerNode>> {
-        Self::new_with_proto(window, None, context, options, can_gc)
-    }
-
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    fn new_with_proto(
-        window: &Window,
-        proto: Option<HandleObject>,
-        context: &BaseAudioContext,
-        options: &PannerOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<PannerNode>> {
-        let node = PannerNode::new_inherited(window, context, options, can_gc)?;
         Ok(reflect_dom_object_with_proto(
-            Box::new(node),
+            cx,
+            Box::new(PannerNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                [
+                    &position_x,
+                    &position_y,
+                    &position_z,
+                    &orientation_x,
+                    &orientation_y,
+                    &orientation_z,
+                ],
+                options,
+            )),
             window,
             proto,
-            can_gc,
         ))
-    }
-}
-
-impl PannerNodeMethods<crate::DomTypeHolder> for PannerNode {
-    /// <https://webaudio.github.io/web-audio-api/#dom-pannernode-pannernode>
-    fn Constructor(
-        window: &Window,
-        proto: Option<HandleObject>,
-        can_gc: CanGc,
-        context: &BaseAudioContext,
-        options: &PannerOptions,
-    ) -> Fallible<DomRoot<PannerNode>> {
-        PannerNode::new_with_proto(window, proto, context, options, can_gc)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-pannernode-positionx>
@@ -356,7 +366,9 @@ impl PannerNodeMethods<crate::DomTypeHolder> for PannerNode {
     /// <https://webaudio.github.io/web-audio-api/#dom-pannernode-coneoutergain>
     fn SetConeOuterGain(&self, val: Finite<f64>) -> Fallible<()> {
         if *val < 0. || *val > 1. {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "coneOuterGain must be between 0 and 1".into(),
+            )));
         }
         self.cone_outer_gain.set(*val);
         let msg = PannerNodeMessage::SetConeGain(self.cone_outer_gain.get());

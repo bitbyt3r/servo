@@ -3,16 +3,17 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::str::FromStr;
 
+use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, SendResult,
 };
 use servo_base::id::WebViewId;
 use servo_url::ImmutableOrigin;
+pub use vedro_types::{BucketMode, StorageIdentifier, StorageType};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ClientStorageThreadHandle {
     sender: GenericSender<ClientStorageThreadMessage>,
 }
@@ -25,7 +26,7 @@ impl ClientStorageThreadHandle {
     pub fn obtain_a_storage_bottle_map(
         &self,
         storage_type: StorageType,
-        webview: WebViewId,
+        webview: Option<WebViewId>,
         storage_identifier: StorageIdentifier,
         origin: ImmutableOrigin,
     ) -> GenericReceiver<Result<StorageProxyMap, String>> {
@@ -45,7 +46,7 @@ impl ClientStorageThreadHandle {
         &self,
         bottle_id: i64,
         name: String,
-    ) -> GenericReceiver<Result<PathBuf, String>> {
+    ) -> GenericReceiver<Result<(PathBuf, bool), String>> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let message = ClientStorageThreadMessage::CreateDatabase {
             bottle_id,
@@ -109,6 +110,12 @@ impl From<ClientStorageThreadHandle> for GenericSender<ClientStorageThreadMessag
     }
 }
 
+impl From<GenericSender<ClientStorageThreadMessage>> for ClientStorageThreadHandle {
+    fn from(sender: GenericSender<ClientStorageThreadMessage>) -> Self {
+        ClientStorageThreadHandle::new(sender)
+    }
+}
+
 impl Deref for ClientStorageThreadHandle {
     type Target = GenericSender<ClientStorageThreadMessage>;
 
@@ -120,75 +127,6 @@ impl Deref for ClientStorageThreadHandle {
 impl DerefMut for ClientStorageThreadHandle {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.sender
-    }
-}
-
-/// <https://storage.spec.whatwg.org/#storage-type>
-#[derive(Debug, Deserialize, Serialize)]
-pub enum StorageType {
-    Local,
-    Session,
-}
-
-impl StorageType {
-    pub fn as_str(&self) -> &str {
-        match self {
-            StorageType::Local => "local",
-            StorageType::Session => "session",
-        }
-    }
-}
-
-/// <https://storage.spec.whatwg.org/#bucket-mode>
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub enum Mode {
-    /// It is initially "best-effort".
-    #[default]
-    BestEffort,
-    Persistent,
-}
-
-impl Mode {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Mode::BestEffort => "best-effort",
-            Mode::Persistent => "persistent",
-        }
-    }
-}
-
-impl FromStr for Mode {
-    type Err = ();
-
-    /// <https://storage.spec.whatwg.org/#bucket-mode>
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "best-effort" => Ok(Mode::BestEffort),
-            "persistent" => Ok(Mode::Persistent),
-            _ => Err(()),
-        }
-    }
-}
-
-/// <https://storage.spec.whatwg.org/#storage-identifier>
-#[derive(Debug, Deserialize, Serialize)]
-pub enum StorageIdentifier {
-    Caches,
-    IndexedDB,
-    LocalStorage,
-    ServiceWorkerRegistrations,
-    SessionStorage,
-}
-
-impl StorageIdentifier {
-    pub fn as_str(&self) -> &str {
-        match self {
-            StorageIdentifier::Caches => "caches",
-            StorageIdentifier::IndexedDB => "indexeddb",
-            StorageIdentifier::LocalStorage => "localstorage",
-            StorageIdentifier::ServiceWorkerRegistrations => "serviceworkerregistration",
-            StorageIdentifier::SessionStorage => "sessionstorage",
-        }
     }
 }
 
@@ -204,25 +142,8 @@ impl<T> From<T> for CreateBucketError<T> {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub enum ClientStorageErrorr<T> {
-    BottleAlreadyExists,
-    BucketDoesNotExist,
-    DatabaseAlreadyExists,
-    DatabaseDoesNotExist,
-    DirectoryCreationFailed,
-    DirectoryDeletionFailed,
-    Internal(T),
-}
-
-impl<T> From<T> for ClientStorageErrorr<T> {
-    fn from(err: T) -> Self {
-        ClientStorageErrorr::Internal(err)
-    }
-}
-
 /// <https://storage.spec.whatwg.org/#storage-proxy-map>
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct StorageProxyMap {
     pub bottle_id: i64,
     pub handle: ClientStorageThreadHandle,
@@ -232,7 +153,7 @@ pub struct StorageProxyMap {
 pub enum ClientStorageThreadMessage {
     ObtainBottleMap {
         storage_type: StorageType,
-        webview: WebViewId,
+        webview: Option<WebViewId>,
         storage_identifier: StorageIdentifier,
         origin: ImmutableOrigin,
         sender: GenericSender<Result<StorageProxyMap, String>>,
@@ -240,7 +161,8 @@ pub enum ClientStorageThreadMessage {
     CreateDatabase {
         bottle_id: i64,
         name: String,
-        sender: GenericSender<Result<PathBuf, String>>,
+        /// Boolean stands for "created".
+        sender: GenericSender<Result<(PathBuf, bool), String>>,
     },
     DeleteDatabase {
         bottle_id: i64,

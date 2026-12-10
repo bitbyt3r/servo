@@ -2,12 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::any::Any;
+
 use malloc_size_of_derive::MallocSizeOf;
 
-use crate::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
-use crate::node::{
+use crate::audio_node::{
     AudioNodeEngine, AudioNodeType, BlockInfo, ChannelCountMode, ChannelInfo, ChannelInterpretation,
 };
+use crate::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
 
 #[derive(Copy, Clone, Debug, MallocSizeOf)]
 pub struct ChannelNodeOptions {
@@ -65,6 +67,10 @@ impl AudioNodeEngine for ChannelMergerNode {
     fn set_channel_count(&mut self, _: u8) {
         panic!("channel merger nodes cannot have their channel count changed");
     }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
 }
 
 #[derive(AudioNodeCommon)]
@@ -117,5 +123,9 @@ impl AudioNodeEngine for ChannelSplitterNode {
 
     fn set_channel_count(&mut self, _: u8) {
         panic!("channel splitter nodes cannot have their channel count changed");
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
     }
 }

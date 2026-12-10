@@ -6,23 +6,26 @@ use std::cell::{Cell, RefCell};
 
 use dom_struct::dom_struct;
 use embedder_traits::{GamepadSupportedHapticEffects, GamepadUpdateType};
+use js::context::JSContext;
 use js::rust::MutableHandleValue;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use super::gamepadbutton::GamepadButton;
 use super::gamepadhapticactuator::GamepadHapticActuator;
 use super::gamepadpose::GamepadPose;
-use crate::dom::bindings::codegen::Bindings::GamepadBinding::{GamepadHand, GamepadMethods};
+use crate::dom::bindings::codegen::Bindings::GamepadBinding::{
+    GamepadHand, GamepadMappingType, GamepadMethods,
+};
 use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, DomSlice};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::gamepadevent::{GamepadEvent, GamepadEventType};
 use crate::dom::window::Window;
-use crate::script_runtime::{CanGc, JSContext};
 
 // This value is for determining when to consider a gamepad as having a user gesture
 // from an axis tilt. This matches the threshold in Chromium.
@@ -39,15 +42,12 @@ pub(crate) struct Gamepad {
     index: Cell<i32>,
     connected: Cell<bool>,
     timestamp: Cell<f64>,
-    mapping_type: String,
-    #[ignore_malloc_size_of = "mozjs"]
+    mapping_type: GamepadMappingType,
     frozen_buttons: CachedFrozenArray,
     buttons: Vec<Dom<GamepadButton>>,
-    #[ignore_malloc_size_of = "mozjs"]
     frozen_axes: CachedFrozenArray,
     axes: RefCell<Vec<f64>>,
     pose: Option<Dom<GamepadPose>>,
-    #[ignore_malloc_size_of = "Defined in rust-webvr"]
     hand: GamepadHand,
     axis_bounds: (f64, f64),
     button_bounds: (f64, f64),
@@ -63,7 +63,7 @@ impl Gamepad {
         index: i32,
         connected: bool,
         timestamp: f64,
-        mapping_type: String,
+        mapping_type: GamepadMappingType,
         buttons: &[&GamepadButton],
         pose: Option<&GamepadPose>,
         hand: GamepadHand,
@@ -95,29 +95,34 @@ impl Gamepad {
         }
     }
 
-    /// When we construct a new gamepad, we initialize the number of buttons and
-    /// axes corresponding to the "standard" gamepad mapping.
-    /// The spec says UAs *may* do this for fingerprint mitigation, and it also
-    /// happens to simplify implementation
-    /// <https://www.w3.org/TR/gamepad/#fingerprinting-mitigation>
+    /// From: <https://www.w3.org/TR/gamepad/#fingerprinting-mitigation>
+    /// The user agent MAY alter the device information exposed through the API to reduce the
+    /// fingerprinting surface. As an example, an implementation can require that a Gamepad
+    /// object have exactly the number of buttons and axes defined in the Standard Gamepad layout
+    /// even if more or fewer inputs are present on the connected device.
+    ///
+    /// So, we initialize the number of buttons and axes corresponding to the "standard" gamepad
+    /// mapping and happens to simplify implementation.
+    /// <https://www.w3.org/TR/gamepad/#dfn-a-new-gamepad>
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         gamepad_id: u32,
         id: String,
-        mapping_type: String,
+        mapping_type: GamepadMappingType,
         axis_bounds: (f64, f64),
         button_bounds: (f64, f64),
         supported_haptic_effects: GamepadSupportedHapticEffects,
         xr: bool,
-        can_gc: CanGc,
     ) -> DomRoot<Gamepad> {
-        let buttons = Gamepad::init_buttons(window, can_gc);
+        let buttons = Gamepad::init_buttons(cx, window);
         rooted_vec!(let buttons <- buttons.iter().map(DomRoot::as_traced));
         let vibration_actuator =
-            GamepadHapticActuator::new(window, gamepad_id, supported_haptic_effects, can_gc);
+            GamepadHapticActuator::new(cx, window, gamepad_id, supported_haptic_effects);
         let index = if xr { -1 } else { 0 };
         let gamepad = reflect_dom_object(
+            cx,
             Box::new(Gamepad::new_inherited(
                 gamepad_id,
                 id,
@@ -125,7 +130,7 @@ impl Gamepad {
                 true,
                 0.,
                 mapping_type,
-                buttons.r(),
+                buttons.as_ref_slice(),
                 None,
                 GamepadHand::_empty,
                 axis_bounds,
@@ -133,7 +138,6 @@ impl Gamepad {
                 &vibration_actuator,
             )),
             window,
-            can_gc,
         );
         gamepad.init_axes();
         gamepad
@@ -162,28 +166,27 @@ impl GamepadMethods<crate::DomTypeHolder> for Gamepad {
     }
 
     /// <https://w3c.github.io/gamepad/#dom-gamepad-mapping>
-    fn Mapping(&self) -> DOMString {
-        DOMString::from(self.mapping_type.clone())
+    fn Mapping(&self) -> GamepadMappingType {
+        self.mapping_type
     }
 
     /// <https://w3c.github.io/gamepad/#dom-gamepad-axes>
-    fn Axes(&self, cx: JSContext, can_gc: CanGc, retval: MutableHandleValue) {
+    fn Axes(&self, cx: &mut JSContext, retval: MutableHandleValue) {
         self.frozen_axes
-            .get_or_init(|| self.axes.borrow().clone(), cx, retval, can_gc);
+            .get_or_init(cx, || self.axes.borrow().clone(), retval);
     }
 
     /// <https://w3c.github.io/gamepad/#dom-gamepad-buttons>
-    fn Buttons(&self, cx: JSContext, retval: MutableHandleValue) {
+    fn Buttons(&self, cx: &mut JSContext, retval: MutableHandleValue) {
         self.frozen_buttons.get_or_init(
+            cx,
             || {
                 self.buttons
                     .iter()
                     .map(|b| DomRoot::from_ref(&**b))
                     .collect()
             },
-            cx,
             retval,
-            CanGc::deprecated_note(),
         );
     }
 
@@ -211,43 +214,30 @@ impl Gamepad {
 
     /// Initialize the standard buttons for a gamepad.
     /// <https://www.w3.org/TR/gamepad/#dfn-initializing-buttons>
-    fn init_buttons(window: &Window, can_gc: CanGc) -> Vec<DomRoot<GamepadButton>> {
+    fn init_buttons(cx: &mut JSContext, window: &Window) -> Vec<DomRoot<GamepadButton>> {
         vec![
-            GamepadButton::new(window, false, false, can_gc), // Bottom button in right cluster
-            GamepadButton::new(window, false, false, can_gc), // Right button in right cluster
-            GamepadButton::new(window, false, false, can_gc), // Left button in right cluster
-            GamepadButton::new(window, false, false, can_gc), // Top button in right cluster
-            GamepadButton::new(window, false, false, can_gc), // Top left front button
-            GamepadButton::new(window, false, false, can_gc), // Top right front button
-            GamepadButton::new(window, false, false, can_gc), // Bottom left front button
-            GamepadButton::new(window, false, false, can_gc), // Bottom right front button
-            GamepadButton::new(window, false, false, can_gc), // Left button in center cluster
-            GamepadButton::new(window, false, false, can_gc), // Right button in center cluster
-            GamepadButton::new(window, false, false, can_gc), // Left stick pressed button
-            GamepadButton::new(window, false, false, can_gc), // Right stick pressed button
-            GamepadButton::new(window, false, false, can_gc), // Top button in left cluster
-            GamepadButton::new(window, false, false, can_gc), // Bottom button in left cluster
-            GamepadButton::new(window, false, false, can_gc), // Left button in left cluster
-            GamepadButton::new(window, false, false, can_gc), // Right button in left cluster
-            GamepadButton::new(window, false, false, can_gc), // Center button in center cluster
+            GamepadButton::new(cx, window, false, false), // Bottom button in right cluster
+            GamepadButton::new(cx, window, false, false), // Right button in right cluster
+            GamepadButton::new(cx, window, false, false), // Left button in right cluster
+            GamepadButton::new(cx, window, false, false), // Top button in right cluster
+            GamepadButton::new(cx, window, false, false), // Top left front button
+            GamepadButton::new(cx, window, false, false), // Top right front button
+            GamepadButton::new(cx, window, false, false), // Bottom left front button
+            GamepadButton::new(cx, window, false, false), // Bottom right front button
+            GamepadButton::new(cx, window, false, false), // Left button in center cluster
+            GamepadButton::new(cx, window, false, false), // Right button in center cluster
+            GamepadButton::new(cx, window, false, false), // Left stick pressed button
+            GamepadButton::new(cx, window, false, false), // Right stick pressed button
+            GamepadButton::new(cx, window, false, false), // Top button in left cluster
+            GamepadButton::new(cx, window, false, false), // Bottom button in left cluster
+            GamepadButton::new(cx, window, false, false), // Left button in left cluster
+            GamepadButton::new(cx, window, false, false), // Right button in left cluster
+            GamepadButton::new(cx, window, false, false), // Center button in center cluster
         ]
     }
 
-    pub(crate) fn update_connected(&self, connected: bool, has_gesture: bool, can_gc: CanGc) {
-        if self.connected.get() == connected {
-            return;
-        }
+    pub(crate) fn update_connected(&self, connected: bool) {
         self.connected.set(connected);
-
-        let event_type = if connected {
-            GamepadEventType::Connected
-        } else {
-            GamepadEventType::Disconnected
-        };
-
-        if has_gesture {
-            self.notify_event(event_type, can_gc);
-        }
     }
 
     pub(crate) fn index(&self) -> i32 {
@@ -262,12 +252,15 @@ impl Gamepad {
         self.timestamp.set(timestamp);
     }
 
-    pub(crate) fn notify_event(&self, event_type: GamepadEventType, can_gc: CanGc) {
-        let event =
-            GamepadEvent::new_with_type(self.global().as_window(), event_type, self, can_gc);
+    pub(crate) fn notify_event(
+        &self,
+        cx: &mut js::context::JSContext,
+        event_type: GamepadEventType,
+    ) {
+        let event = GamepadEvent::new_with_type(cx, self.global().as_window(), event_type, self);
         event
             .upcast::<Event>()
-            .fire(self.global().as_window().upcast::<EventTarget>(), can_gc);
+            .fire(cx, self.global().as_window().upcast::<EventTarget>());
     }
 
     /// Initialize the number of axes in the "standard" gamepad mapping.
@@ -319,6 +312,10 @@ impl Gamepad {
         } else {
             warn!("Button bounds difference is either 0 or non-finite!");
         }
+    }
+
+    pub(crate) fn connected(&self) -> bool {
+        self.connected.get()
     }
 
     /// <https://www.w3.org/TR/gamepad/#dfn-exposed>

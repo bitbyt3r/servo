@@ -31,10 +31,14 @@ ul[type=square i], li[type=square i] { list-style-type: square; }
 
 table[align=left i] { float: left; }
 table[align=right i] { float: right; }
-table[align=center i] { margin-left: auto; margin-right: auto; }
-:matches(thead, tbody, tfoot, tr, td, th)[align=absmiddle i] {
+table[align=center i] { margin-inline: auto; }
+:is(thead, tbody, tfoot, tr, td, th)[align=absmiddle i] {
   text-align: center;
 }
+:is(thead, tbody, tfoot, tr, td, th):is([align=center i], [align=middle i]) { text-align: center; }
+:is(thead, tbody, tfoot, tr, td, th)[align=left i] { text-align: left; }
+:is(thead, tbody, tfoot, tr, td, th)[align=right i] { text-align: right; }
+:is(thead, tbody, tfoot, tr, td, th)[align=justify i] { text-align: justify; }
 
 caption[align=bottom i] { caption-side: bottom; }
 p[align=left i], h1[align=left i], h2[align=left i], h3[align=left i], h4[align=left i], h5[align=left i], h6[align=left i] { text-align: left; }
@@ -56,6 +60,7 @@ table[rules=none i], table[rules=groups i], table[rules=rows i], table[rules=col
 table:-servo-nonzero-border {
   border-style: outset;
 }
+/* These border styles are deliberately physical, not logical */
 table[frame=void i] { border-style: hidden; }
 table[frame=above i] { border-style: outset hidden hidden hidden; }
 table[frame=below i] { border-style: hidden hidden outset hidden; }
@@ -101,31 +106,26 @@ table[rules=all i] > tfoot > tr > td, table[rules=all i] > tfoot > tr > th {
 }
 
 table[rules=groups i] > colgroup {
-  border-left-width: 1px;
-  border-left-style: solid;
-  border-right-width: 1px;
-  border-right-style: solid;
+  border-inline-width: 1px;
+  border-inline-style: solid;
 }
 table[rules=groups i] > tr,
 table[rules=groups i] > thead > tr,
 table[rules=groups i] > tbody > tr,
 table[rules=groups i] > tfoot > tr {
-  border-top-width: 1px;
-  border-top-style: solid;
-  border-bottom-width: 1px;
-  border-bottom-style: solid;
+  border-block-width: 1px;
+  border-block-style: solid;
 }
 table[rules=rows i] > tr,
 table[rules=rows i] > thead > tr,
 table[rules=rows i] > tbody > tr,
 table[rules=rows i] > tfoot > tr {
-  border-top-width: 1px;
-  border-top-style: solid;
-  border-bottom-width: 1px;
-  border-bottom-style: solid;
+  border-block-width: 1px;
+  border-block-style: solid;
 }
 
 
+/* These margins are deliberately physical, not logical */
 hr[align=left] { margin-left: 0; margin-right: auto; }
 hr[align=right] { margin-left: auto; margin-right: 0; }
 hr[align=center] { margin-left: auto; margin-right: auto; }

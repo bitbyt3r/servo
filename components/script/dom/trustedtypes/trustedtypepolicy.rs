@@ -2,10 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
-
 use dom_struct::dom_struct;
 use js::rust::HandleValue;
+use script_bindings::callback::TracedCallback;
+use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object};
 use strum::AsRefStr;
 
 use crate::dom::bindings::callback::ExceptionHandling;
@@ -16,29 +16,24 @@ use crate::dom::bindings::codegen::Bindings::TrustedTypePolicyFactoryBinding::{
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString;
 use crate::dom::bindings::error::Error::Type;
 use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::reflector::{
-    DomGlobal, DomObject, Reflector, reflect_dom_object_with_cx,
-};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub struct TrustedTypePolicy {
     reflector_: Reflector,
 
     name: String,
 
-    #[conditional_malloc_size_of]
-    create_html: Option<Rc<CreateHTMLCallback>>,
-    #[conditional_malloc_size_of]
-    create_script: Option<Rc<CreateScriptCallback>>,
-    #[conditional_malloc_size_of]
-    create_script_url: Option<Rc<CreateScriptURLCallback>>,
+    create_html: Option<TracedCallback<CreateHTMLCallback>>,
+    create_script: Option<TracedCallback<CreateScriptCallback>>,
+    create_script_url: Option<TracedCallback<CreateScriptURLCallback>>,
 }
 
 #[derive(AsRefStr, Clone)]
@@ -81,7 +76,7 @@ impl TrustedTypePolicy {
         options: &TrustedTypePolicyOptions,
         global: &GlobalScope,
     ) -> DomRoot<Self> {
-        reflect_dom_object_with_cx(Box::new(Self::new_inherited(name, options)), global, cx)
+        reflect_dom_object(cx, Box::new(Self::new_inherited(name, options)), global)
     }
 
     /// <https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-policy-value-algorithm>
@@ -114,12 +109,7 @@ impl TrustedTypePolicy {
                     // Step 4: Let policyValue be the result of invoking function with value as a first argument,
                     // items of arguments as subsequent arguments, and callback **this** value set to undefined,
                     // rethrowing any exceptions.
-                    callback.Call__(
-                        input,
-                        arguments,
-                        ExceptionHandling::Rethrow,
-                        CanGc::from_cx(cx),
-                    )
+                    callback.Call__(cx, input, arguments, ExceptionHandling::Rethrow)
                 },
             },
             TrustedType::TrustedScript => match &self.create_script {
@@ -130,12 +120,7 @@ impl TrustedTypePolicy {
                     // Step 4: Let policyValue be the result of invoking function with value as a first argument,
                     // items of arguments as subsequent arguments, and callback **this** value set to undefined,
                     // rethrowing any exceptions.
-                    callback.Call__(
-                        input,
-                        arguments,
-                        ExceptionHandling::Rethrow,
-                        CanGc::from_cx(cx),
-                    )
+                    callback.Call__(cx, input, arguments, ExceptionHandling::Rethrow)
                 },
             },
             TrustedType::TrustedScriptURL => match &self.create_script_url {
@@ -147,12 +132,7 @@ impl TrustedTypePolicy {
                     // items of arguments as subsequent arguments, and callback **this** value set to undefined,
                     // rethrowing any exceptions.
                     callback
-                        .Call__(
-                            input,
-                            arguments,
-                            ExceptionHandling::Rethrow,
-                            CanGc::from_cx(cx),
-                        )
+                        .Call__(cx, input, arguments, ExceptionHandling::Rethrow)
                         .map(|result| result.map(DOMString::from))
                 },
             },

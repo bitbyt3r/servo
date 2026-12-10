@@ -14,29 +14,28 @@ use euclid::default::Point2D;
 // shapers. For now, however, HarfBuzz is a hard dependency.
 use harfbuzz_sys::{
     HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS, HB_DIRECTION_LTR, HB_DIRECTION_RTL,
-    HB_MEMORY_MODE_READONLY, HB_OT_LAYOUT_BASELINE_TAG_HANGING,
-    HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT, HB_OT_LAYOUT_BASELINE_TAG_ROMAN,
-    hb_blob_create, hb_blob_t, hb_bool_t, hb_buffer_add_utf8, hb_buffer_create, hb_buffer_destroy,
-    hb_buffer_get_glyph_infos, hb_buffer_get_glyph_positions, hb_buffer_get_length,
+    HB_MEMORY_MODE_READONLY, hb_blob_create, hb_blob_t, hb_bool_t, hb_buffer_add_utf8,
+    hb_buffer_create, hb_buffer_destroy, hb_buffer_get_glyph_infos, hb_buffer_get_glyph_positions,
     hb_buffer_set_cluster_level, hb_buffer_set_direction, hb_buffer_set_language,
     hb_buffer_set_script, hb_buffer_t, hb_codepoint_t, hb_face_create_for_tables, hb_face_destroy,
-    hb_face_t, hb_feature_t, hb_font_create, hb_font_destroy, hb_font_funcs_create,
-    hb_font_funcs_set_glyph_h_advance_func, hb_font_funcs_set_nominal_glyph_func, hb_font_funcs_t,
-    hb_font_set_funcs, hb_font_set_ppem, hb_font_set_scale, hb_font_set_variations, hb_font_t,
-    hb_glyph_info_t, hb_glyph_position_t, hb_language_from_string, hb_ot_layout_get_baseline,
-    hb_position_t, hb_script_from_iso15924_tag, hb_shape, hb_tag_t, hb_variation_t,
+    hb_face_t, hb_feature_t, hb_font_create, hb_font_create_sub_font, hb_font_destroy,
+    hb_font_funcs_create, hb_font_funcs_set_glyph_h_advance_func,
+    hb_font_funcs_set_nominal_glyph_func, hb_font_funcs_t, hb_font_set_funcs, hb_font_set_ppem,
+    hb_font_set_scale, hb_font_set_variations, hb_font_t, hb_glyph_info_t, hb_glyph_position_t,
+    hb_language_from_string, hb_ot_tag_to_language, hb_position_t, hb_script_from_iso15924_tag,
+    hb_shape, hb_tag_t, hb_variation_t,
 };
 use num_traits::Zero;
+use read_fonts::collections::int_set::Domain;
 use read_fonts::types::Tag;
 
 use super::{GlyphShapingResult, ShapedGlyph, unicode_script_to_iso15924_tag};
+use crate::font::FontTableMethods;
 use crate::platform::font::FontTable;
 use crate::{
-    BASE, Font, FontBaseline, FontTableMethods, GlyphId, GlyphStore, KERN, LIGA, ShapingFlags,
-    ShapingOptions, fixed_to_float, float_to_fixed,
+    Font, GlyphId, ShapedText, ShapingFlags, ShapingOptions, fixed_to_float, float_to_fixed,
 };
 
-const HB_OT_TAG_DEFAULT_SCRIPT: hb_tag_t = u32::from_be_bytes(Tag::new(b"DFLT").to_be_bytes());
 const HB_OT_TAG_DEFAULT_LANGUAGE: hb_tag_t = u32::from_be_bytes(Tag::new(b"dflt").to_be_bytes());
 
 pub(crate) struct HarfbuzzGlyphShapingResult {
@@ -47,12 +46,12 @@ pub(crate) struct HarfbuzzGlyphShapingResult {
 }
 
 impl HarfbuzzGlyphShapingResult {
-    /// Create a new [`ShapedGlyphData`] from the given HarfBuzz buffer.
+    /// Create a new [`HarfbuzzGlyphShapingResult`] from the given HarfBuzz buffer.
     ///
     /// # Safety
     ///
     /// - Passing an invalid buffer pointer to this function results in undefined behavior.
-    /// - This function takes ownership of the buffer and the ShapedGlyphData destroys the buffer when dropped
+    /// - This function takes ownership of the buffer and the HarfbuzzGlyphShapingResult destroys the buffer when dropped
     ///   so the pointer must an owned pointer and must not be used after being passed to this function
     unsafe fn new(buffer: *mut hb_buffer_t) -> HarfbuzzGlyphShapingResult {
         let mut glyph_count = 0;
@@ -148,6 +147,12 @@ impl GlyphShapingResult for HarfbuzzGlyphShapingResult {
     }
 
     fn is_rtl(&self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        // SAFETY: We assume self.glyph_infos is a valid non-zero ptr
+        // to an array of self.count items. We checked self.count != 0
+        // and hence both calculated pointers are within the bounds.
         unsafe {
             let first_glyph_info = self.glyph_infos.add(0);
             let last_glyph_info = self.glyph_infos.add(self.count - 1);
@@ -160,7 +165,6 @@ impl GlyphShapingResult for HarfbuzzGlyphShapingResult {
 pub(crate) struct Shaper {
     hb_face: *mut hb_face_t,
     hb_font: *mut hb_font_t,
-    font: *const Font,
 }
 
 // The HarfBuzz API is thread safe as well as our `Font`, so we can make the data
@@ -202,7 +206,28 @@ impl Shaper {
                 Shaper::float_to_fixed(pt_size) as c_int,
             );
 
-            // configure static function callbacks.
+            let variations = font.variations();
+            if !variations.is_empty() {
+                let variations: Vec<_> = variations
+                    .iter()
+                    .map(|variation| hb_variation_t {
+                        tag: variation.tag.to_u32(),
+                        value: variation.value,
+                    })
+                    .collect();
+
+                hb_font_set_variations(hb_font, variations.as_ptr(), variations.len() as u32);
+            }
+
+            // Create a subfont before setting font-funcs so that we can
+            // inherit the default font-funcs for the funcs we don't set.
+            let hb_font = {
+                let sub_font = hb_font_create_sub_font(hb_font);
+                hb_font_destroy(hb_font);
+                sub_font
+            };
+
+            // Now configure the subset of function callbacks that we do implement.
             hb_font_set_funcs(
                 hb_font,
                 HB_FONT_FUNCS.0,
@@ -210,35 +235,17 @@ impl Shaper {
                 None,
             );
 
-            if servo_config::pref!(layout_variable_fonts_enabled) {
-                let variations = &font.variations();
-                if !variations.is_empty() {
-                    let variations: Vec<_> = variations
-                        .iter()
-                        .map(|variation| hb_variation_t {
-                            tag: variation.tag,
-
-                            value: variation.value,
-                        })
-                        .collect();
-
-                    hb_font_set_variations(hb_font, variations.as_ptr(), variations.len() as u32);
-                }
-            }
-
-            Shaper {
-                hb_face,
-                hb_font,
-                font,
-            }
+            Shaper { hb_face, hb_font }
         }
     }
 
     /// Calculate the layout metrics associated with the given text with the [`Shaper`]s font.
-    fn shaped_glyph_data(
+    pub(crate) fn shaped_glyph_data(
         &self,
+        _: &Font,
         text: &str,
         options: &ShapingOptions,
+        font_features: &[(Tag, u32)],
     ) -> HarfbuzzGlyphShapingResult {
         unsafe {
             let hb_buffer: *mut hb_buffer_t = hb_buffer_create();
@@ -264,37 +271,25 @@ impl Shaper {
                 text.len() as c_int,
             );
 
-            let language = options.language;
-            let hb_language = hb_language_from_string(
-                language.as_str().as_ptr() as *const c_char,
-                language.as_str().len() as c_int,
-            );
+            let hb_language = if let Some(language_override) = options.language_override {
+                hb_ot_tag_to_language(u32::from_be_bytes(language_override.to_be_bytes()))
+            } else if !options.language.is_empty() {
+                let language: &str = &options.language;
+                hb_language_from_string(language.as_ptr() as *const c_char, language.len() as c_int)
+            } else {
+                hb_ot_tag_to_language(HB_OT_TAG_DEFAULT_LANGUAGE)
+            };
             hb_buffer_set_language(hb_buffer, hb_language);
 
-            let mut features = Vec::new();
-            if options
-                .flags
-                .contains(ShapingFlags::IGNORE_LIGATURES_SHAPING_FLAG)
-            {
-                features.push(hb_feature_t {
-                    tag: u32::from_be_bytes(LIGA.to_be_bytes()),
-                    value: 0,
-                    start: 0,
-                    end: hb_buffer_get_length(hb_buffer),
+            let mut features: Vec<_> = font_features
+                .iter()
+                .map(|(tag, value)| hb_feature_t {
+                    tag: u32::from_be_bytes(tag.to_be_bytes()),
+                    value: *value,
+                    start: 0,      // HB_FEATURE_GLOBAL_START
+                    end: u32::MAX, // HB_FEATURE_GLOBAL_END
                 })
-            }
-            if options
-                .flags
-                .contains(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG)
-            {
-                features.push(hb_feature_t {
-                    tag: u32::from_be_bytes(KERN.to_be_bytes()),
-                    value: 0,
-                    start: 0,
-                    end: hb_buffer_get_length(hb_buffer),
-                })
-            }
-
+                .collect();
             hb_shape(
                 self.hb_font,
                 hb_buffer,
@@ -306,51 +301,19 @@ impl Shaper {
         }
     }
 
-    pub(crate) fn shape_text(&self, text: &str, options: &ShapingOptions) -> GlyphStore {
-        GlyphStore::with_shaped_glyph_data(text, options, &self.shaped_glyph_data(text, options))
-    }
-
-    pub(crate) fn baseline(&self) -> Option<FontBaseline> {
-        unsafe { (*self.font).table_for_tag(BASE)? };
-
-        let mut hanging_baseline = 0;
-        let mut alphabetic_baseline = 0;
-        let mut ideographic_baseline = 0;
-
-        unsafe {
-            hb_ot_layout_get_baseline(
-                self.hb_font,
-                HB_OT_LAYOUT_BASELINE_TAG_ROMAN,
-                HB_DIRECTION_LTR,
-                HB_OT_TAG_DEFAULT_SCRIPT,
-                HB_OT_TAG_DEFAULT_LANGUAGE,
-                &mut alphabetic_baseline as *mut _,
-            );
-
-            hb_ot_layout_get_baseline(
-                self.hb_font,
-                HB_OT_LAYOUT_BASELINE_TAG_HANGING,
-                HB_DIRECTION_LTR,
-                HB_OT_TAG_DEFAULT_SCRIPT,
-                HB_OT_TAG_DEFAULT_LANGUAGE,
-                &mut hanging_baseline as *mut _,
-            );
-
-            hb_ot_layout_get_baseline(
-                self.hb_font,
-                HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT,
-                HB_DIRECTION_LTR,
-                HB_OT_TAG_DEFAULT_SCRIPT,
-                HB_OT_TAG_DEFAULT_LANGUAGE,
-                &mut ideographic_baseline as *mut _,
-            );
-        }
-
-        Some(FontBaseline {
-            ideographic_baseline: Shaper::fixed_to_float(ideographic_baseline) as f32,
-            alphabetic_baseline: Shaper::fixed_to_float(alphabetic_baseline) as f32,
-            hanging_baseline: Shaper::fixed_to_float(hanging_baseline) as f32,
-        })
+    #[allow(dead_code)]
+    pub(crate) fn shape_text(
+        &self,
+        font: &Font,
+        text: &str,
+        options: &ShapingOptions,
+        font_features: &[(Tag, u32)],
+    ) -> ShapedText {
+        ShapedText::with_shaped_glyph_data(
+            text,
+            options,
+            &self.shaped_glyph_data(font, text, options, font_features),
+        )
     }
 
     fn float_to_fixed(f: f64) -> i32 {

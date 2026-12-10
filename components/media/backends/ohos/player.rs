@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time;
 
 use crossbeam_channel::Sender;
-use ipc_channel::ipc::{IpcReceiver, channel};
 use log::{debug, error, warn};
+use malloc_size_of_derive::MallocSizeOf;
 use ohos_media_sys::avformat::{
     OH_AVFormat, OH_AVFormat_GetFloatValue, OH_AVFormat_GetIntValue, OH_AVFormat_GetLongValue,
 };
@@ -19,6 +19,7 @@ use ohos_media_sys::avplayer_base::{
     OH_PLAYER_SEEK_POSITION, OH_PLAYER_STATE, OH_PLAYER_STATE_CHANGE_REASON,
     OH_PLAYER_VIDEO_HEIGHT, OH_PLAYER_VIDEO_WIDTH, OH_PLAYER_VOLUME,
 };
+use servo_base::generic_channel::{GenericCallback, GenericReceiver, channel};
 use servo_media::{BackendMsg, ClientContextId, MediaInstance, MediaInstanceError};
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::{self, Buffer, VideoFrame, VideoFrameData};
@@ -36,15 +37,19 @@ use crate::ohos_media::source::MediaSourceWrapper;
 const FRAME_HEIGHT_MULTIPLE: i32 = 32;
 
 /// This is used to fill the gap between internal AVPlayer state and Player State exposed to Media Element.
+#[derive(MallocSizeOf)]
 pub struct StateManager {
     pub internal_state: InternalState,
     pub player_state: PlayerState,
 }
 
+#[derive(MallocSizeOf)]
 pub struct InternalState {
+    #[ignore_malloc_size_of = "External type"]
     pub state: AVPlayerState,
 }
 
+#[derive(MallocSizeOf)]
 pub struct PlayerState {
     pub paused: bool,
 }
@@ -60,14 +65,21 @@ impl StateManager {
     }
 }
 
+#[derive(MallocSizeOf)]
 pub struct OhosAvPlayer {
     id: usize,
     context_id: ClientContextId,
+    #[conditional_malloc_size_of]
     player_inner: Arc<Mutex<OhosPlayerInner>>,
-    event_sender: Arc<Mutex<ipc_channel::ipc::IpcSender<servo_media::player::PlayerEvent>>>,
+    #[conditional_malloc_size_of]
+    event_sender: Arc<Mutex<GenericCallback<servo_media::player::PlayerEvent>>>,
+    #[conditional_malloc_size_of]
     video_sink: Option<Arc<Mutex<VideoSink>>>,
+    #[conditional_malloc_size_of]
     backend_chan: Arc<Mutex<mpsc::Sender<BackendMsg>>>,
+    #[ignore_malloc_size_of = "Metadata does not implement copy which is needed for conditional"]
     last_metadata: Arc<Mutex<Cell<Metadata>>>,
+    #[conditional_malloc_size_of]
     state_manager: Arc<Mutex<StateManager>>,
 }
 
@@ -84,7 +96,7 @@ impl OhosAvPlayer {
     pub fn new(
         id: usize,
         context_id: ClientContextId,
-        sender: ipc_channel::ipc::IpcSender<servo_media::player::PlayerEvent>,
+        sender: GenericCallback<servo_media::player::PlayerEvent>,
         video_renderer: Option<
             std::sync::Arc<std::sync::Mutex<dyn servo_media::player::video::VideoFrameRenderer>>,
         >,
@@ -348,7 +360,7 @@ impl OhosAvPlayer {
 
 struct SeekChannel {
     sender: SeekLock,
-    recv: IpcReceiver<SeekLockMsg>,
+    recv: GenericReceiver<SeekLockMsg>,
 }
 
 impl SeekChannel {
@@ -465,6 +477,21 @@ impl Player for OhosAvPlayer {
         Ok(())
     }
 
+    fn set_seekable(&self, seekable: bool) -> Result<(), servo_media::player::PlayerError> {
+        debug!("SetSeekable: {}", seekable);
+
+        Ok(())
+    }
+
+    fn set_download_buffering_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<(), servo_media::player::PlayerError> {
+        debug!("SetDownloadBufferingEnabled: {}", enabled);
+
+        Ok(())
+    }
+
     fn set_playback_rate(
         &self,
         playback_rate: f64,
@@ -518,7 +545,8 @@ impl Player for OhosAvPlayer {
     }
 
     fn can_resume(&self) -> bool {
-        todo!()
+        warn!("OhosAvPlayer: can_resume not fully supported");
+        true
     }
 
     fn paused(&self) -> bool {
@@ -540,11 +568,16 @@ impl Player for OhosAvPlayer {
 
 /// Used when acquiring the decoded Video Frame,
 /// and upload it to Media Frame Renderer in media element.
+#[derive(MallocSizeOf)]
 struct VideoSink {
+    #[ignore_malloc_size_of = "Cannot be measured for now"]
     video_render:
         std::sync::Arc<std::sync::Mutex<dyn servo_media::player::video::VideoFrameRenderer>>,
+    #[conditional_malloc_size_of]
     player_inner: Arc<Mutex<OhosPlayerInner>>,
-    event_sender: Arc<Mutex<ipc_channel::ipc::IpcSender<servo_media::player::PlayerEvent>>>,
+    #[conditional_malloc_size_of]
+    event_sender: Arc<Mutex<GenericCallback<servo_media::player::PlayerEvent>>>,
+    #[ignore_malloc_size_of = "Sender does not implement copy"]
     thread_send_chan: Cell<Option<Sender<RenderMsg>>>,
 }
 
@@ -559,7 +592,7 @@ impl VideoSink {
             std::sync::Mutex<dyn servo_media::player::video::VideoFrameRenderer>,
         >,
         player_inner: Arc<Mutex<OhosPlayerInner>>,
-        event_sender: Arc<Mutex<ipc_channel::ipc::IpcSender<servo_media::player::PlayerEvent>>>,
+        event_sender: Arc<Mutex<GenericCallback<servo_media::player::PlayerEvent>>>,
     ) -> Self {
         VideoSink {
             video_render,
@@ -713,6 +746,7 @@ impl Drop for VideoSink {
     }
 }
 
+#[derive(MallocSizeOf)]
 struct OhosBuffer {
     data: Vec<u8>,
 }

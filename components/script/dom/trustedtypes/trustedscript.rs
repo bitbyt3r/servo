@@ -7,11 +7,12 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::CompilationType;
 use js::rust::HandleValue;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::TrustedScriptBinding::TrustedScriptMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
 use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::CspReporting;
@@ -25,19 +26,19 @@ use crate::dom::trustedtypes::trustedtypepolicyfactory::{
 pub struct TrustedScript {
     reflector_: Reflector,
 
-    data: DOMString,
+    data: TracedDOMString,
 }
 
 impl TrustedScript {
     fn new_inherited(data: DOMString) -> Self {
         Self {
             reflector_: Reflector::new(),
-            data,
+            data: data.traced(),
         }
     }
 
     pub(crate) fn new(cx: &mut JSContext, data: DOMString, global: &GlobalScope) -> DomRoot<Self> {
-        reflect_dom_object_with_cx(Box::new(Self::new_inherited(data)), global, cx)
+        reflect_dom_object(cx, Box::new(Self::new_inherited(data)), global)
     }
 
     pub(crate) fn get_trusted_type_compliant_string(
@@ -58,11 +59,13 @@ impl TrustedScript {
                 )
             },
 
-            TrustedScriptOrString::TrustedScript(trusted_script) => Ok(trusted_script.data.clone()),
+            TrustedScriptOrString::TrustedScript(trusted_script) => {
+                Ok(trusted_script.data.clone().root())
+            },
         }
     }
 
-    pub(crate) fn data(&self) -> &DOMString {
+    pub(crate) fn data(&self) -> &TracedDOMString {
         &self.data
     }
 
@@ -87,12 +90,11 @@ impl TrustedScript {
         };
         // Step 2.2. Let isTrusted be true if bodyArg implements TrustedScript,
         // and false otherwise.
-        let mut is_trusted = match TrustedTypePolicyFactory::is_trusted_script(cx.into(), body_arg)
-        {
+        let mut is_trusted = match TrustedTypePolicyFactory::is_trusted_script(cx, body_arg) {
             // Step 2.3. If isTrusted is true then:
             Ok(trusted_script) => {
                 // Step 2.3.1. If bodyString is not equal to bodyArg’s data, set isTrusted to false.
-                body_string == trusted_script.data
+                *body_string == trusted_script.data
             },
             _ => false,
         };
@@ -108,7 +110,7 @@ impl TrustedScript {
                     TrustedScriptOrString::TrustedScript(trusted_script) => {
                         // Step 2.4.2.2.1. if parameterStrings[index] is not equal to arg’s data,
                         // set isTrusted to false.
-                        if parameter_strings[index] != *trusted_script.data() {
+                        if *parameter_strings[index] != *trusted_script.data() {
                             is_trusted = false;
                         }
                     },
@@ -149,9 +151,9 @@ impl TrustedScript {
                 },
             }
         };
-        global
-            .get_csp_list()
-            .is_js_evaluation_allowed(global, &source_string.str())
+        global.call_on_csp_list(|csp_list| {
+            csp_list.is_js_evaluation_allowed(cx, global, &source_string)
+        })
     }
 }
 
@@ -165,11 +167,11 @@ impl fmt::Display for TrustedScript {
 impl TrustedScriptMethods<crate::DomTypeHolder> for TrustedScript {
     /// <https://www.w3.org/TR/trusted-types/#trustedscript-stringification-behavior>
     fn Stringifier(&self) -> DOMString {
-        self.data.clone()
+        self.data.clone().root()
     }
 
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedscript-tojson>
     fn ToJSON(&self) -> DOMString {
-        self.data.clone()
+        self.data.clone().root()
     }
 }

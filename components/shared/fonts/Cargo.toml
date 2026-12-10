@@ -13,8 +13,13 @@ description.workspace = true
 name = "fonts_traits"
 path = "lib.rs"
 
+[features]
+harfrust = ["dep:harfrust"]
+
 [dependencies]
 atomic_refcell = { workspace = true }
+fontsan = { workspace = true }
+harfrust = { workspace = true, optional = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
@@ -25,11 +30,16 @@ parking_lot = { workspace = true }
 profile_traits = { workspace = true }
 read-fonts = { workspace = true }
 serde = { workspace = true }
+servo_arc = { workspace = true }
 servo-base = { workspace = true }
 servo-url = { workspace = true }
+skrifa = { workspace = true }
 stylo = { workspace = true }
 uuid = { workspace = true }
 webrender_api = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 dwrote = { workspace = true }
+
+[lints]
+workspace = true

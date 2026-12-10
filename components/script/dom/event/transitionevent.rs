@@ -3,7 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
@@ -13,12 +16,10 @@ use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::{
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct TransitionEvent {
@@ -26,7 +27,7 @@ pub(crate) struct TransitionEvent {
     #[no_trace]
     property_name: Atom,
     elapsed_time: Finite<f32>,
-    pseudo_element: DOMString,
+    pseudo_element: TracedDOMString,
 }
 
 impl TransitionEvent {
@@ -35,31 +36,31 @@ impl TransitionEvent {
             event: Event::new_inherited(),
             property_name: Atom::from(init.propertyName.clone()),
             elapsed_time: init.elapsedTime,
-            pseudo_element: init.pseudoElement.clone(),
+            pseudo_element: init.pseudoElement.clone().traced(),
         }
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         type_: Atom,
         init: &TransitionEventInit,
-        can_gc: CanGc,
     ) -> DomRoot<TransitionEvent> {
-        Self::new_with_proto(window, None, type_, init, can_gc)
+        Self::new_with_proto(cx, window, None, type_, init)
     }
 
     fn new_with_proto(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
         type_: Atom,
         init: &TransitionEventInit,
-        can_gc: CanGc,
     ) -> DomRoot<TransitionEvent> {
         let ev = reflect_dom_object_with_proto(
+            cx,
             Box::new(TransitionEvent::new_inherited(init)),
             window,
             proto,
-            can_gc,
         );
         {
             let event = ev.upcast::<Event>();
@@ -72,24 +73,24 @@ impl TransitionEvent {
 impl TransitionEventMethods<crate::DomTypeHolder> for TransitionEvent {
     /// <https://drafts.csswg.org/css-transitions/#dom-transitionevent-transitionevent>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         type_: DOMString,
         init: &TransitionEventInit,
     ) -> Fallible<DomRoot<TransitionEvent>> {
         Ok(TransitionEvent::new_with_proto(
+            cx,
             window,
             proto,
             Atom::from(type_),
             init,
-            can_gc,
         ))
     }
 
     /// <https://drafts.csswg.org/css-transitions/#Events-TransitionEvent-propertyName>
     fn PropertyName(&self) -> DOMString {
-        DOMString::from(&*self.property_name)
+        TracedDOMString::from(self.property_name.clone()).root()
     }
 
     /// <https://drafts.csswg.org/css-transitions/#Events-TransitionEvent-elapsedTime>
@@ -99,7 +100,7 @@ impl TransitionEventMethods<crate::DomTypeHolder> for TransitionEvent {
 
     /// <https://drafts.csswg.org/css-transitions/#Events-TransitionEvent-pseudoElement>
     fn PseudoElement(&self) -> DOMString {
-        self.pseudo_element.clone()
+        self.pseudo_element.clone().root()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

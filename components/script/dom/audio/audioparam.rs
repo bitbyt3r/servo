@@ -6,9 +6,11 @@ use std::cell::Cell;
 use std::sync::mpsc;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use script_bindings::cformat;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_media::audio::audio_node::{AudioNodeMessage, AudioNodeType};
 use servo_media::audio::graph::NodeId;
-use servo_media::audio::node::{AudioNodeMessage, AudioNodeType};
 use servo_media::audio::param::{ParamRate, ParamType, RampKind, UserAutomationEvent};
 
 use crate::conversions::Convert;
@@ -18,32 +20,29 @@ use crate::dom::bindings::codegen::Bindings::AudioParamBinding::{
 };
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct AudioParam {
     reflector_: Reflector,
     context: Dom<BaseAudioContext>,
-    #[ignore_malloc_size_of = "servo_media"]
     #[no_trace]
     node: Option<NodeId>,
-    #[ignore_malloc_size_of = "servo_media"]
     #[no_trace]
     node_type: AudioNodeType,
-    #[ignore_malloc_size_of = "servo_media"]
     #[no_trace]
     param: ParamType,
     automation_rate: Cell<AutomationRate>,
+    /// The last value reported by the rendering thread, returned if that thread has gone away.
+    last_value: Cell<f32>,
     default_value: f32,
     min_value: f32,
     max_value: f32,
 }
 
 impl AudioParam {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         context: &BaseAudioContext,
         node: Option<NodeId>,
@@ -61,15 +60,17 @@ impl AudioParam {
             node_type,
             param,
             automation_rate: Cell::new(automation_rate),
+            last_value: Cell::new(default_value),
             default_value,
             min_value,
             max_value,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         context: &BaseAudioContext,
         node: Option<NodeId>,
@@ -79,7 +80,6 @@ impl AudioParam {
         default_value: f32,
         min_value: f32,
         max_value: f32,
-        can_gc: CanGc,
     ) -> DomRoot<AudioParam> {
         let audio_param = AudioParam::new_inherited(
             context,
@@ -91,7 +91,12 @@ impl AudioParam {
             min_value,
             max_value,
         );
-        reflect_dom_object(Box::new(audio_param), window, can_gc)
+        // Update the value range
+        audio_param.message_node(AudioNodeMessage::SetParamRange(
+            audio_param.param,
+            (min_value, max_value),
+        ));
+        reflect_dom_object(cx, Box::new(audio_param), window)
     }
 
     fn message_node(&self, message: AudioNodeMessage) {
@@ -132,7 +137,9 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
             self.node_type == AudioNodeType::AudioBufferSourceNode &&
             (self.param == ParamType::Detune || self.param == ParamType::PlaybackRate)
         {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "This AudioParam must be \"k-rate\"".into(),
+            )));
         }
 
         self.automation_rate.set(automation_rate);
@@ -151,7 +158,12 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
         }
         let (tx, rx) = mpsc::channel();
         self.message_node(AudioNodeMessage::GetParamValue(self.param, tx));
-        Finite::wrap(rx.recv().unwrap())
+        // The rendering thread is gone if the context was closed or the thread panicked.
+        // Keep returning the last value it reported instead of panicking.
+        if let Ok(value) = rx.recv() {
+            self.last_value.set(value);
+        }
+        Finite::wrap(self.last_value.get())
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-value>
@@ -280,7 +292,9 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
             )));
         }
         if values.len() < 2. as usize {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "Values must contain at least 2 elements".into(),
+            )));
         }
 
         if *end_time < 0. {

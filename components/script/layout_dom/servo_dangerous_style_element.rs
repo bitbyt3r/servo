@@ -46,7 +46,6 @@ use stylo_dom::ElementState;
 
 use crate::dom::bindings::inheritance::{
     CharacterDataTypeId, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId, NodeTypeId,
-    TextTypeId,
 };
 use crate::dom::bindings::root::LayoutDom;
 use crate::dom::element::Element;
@@ -85,14 +84,6 @@ impl<'dom> DangerousStyleElement<'dom> for ServoDangerousStyleElement<'dom> {
 
     fn layout_element(&self) -> ServoLayoutElement<'dom> {
         self.element.into()
-    }
-}
-
-impl<'dom> style::dom::AttributeProvider for ServoDangerousStyleElement<'dom> {
-    fn get_attr(&self, attr: &style::LocalName, namespace: &style::Namespace) -> Option<String> {
-        self.element
-            .get_attr_val_for_layout(namespace, attr)
-            .map(Into::into)
     }
 }
 
@@ -173,7 +164,15 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     fn may_have_animations(&self) -> bool {
-        true
+        unsafe { self.as_node().node.get_flag(NodeFlags::HAS_EVER_ANIMATED) }
+    }
+
+    fn set_may_have_animations(&self) {
+        unsafe {
+            self.as_node()
+                .node
+                .set_flag(NodeFlags::HAS_EVER_ANIMATED, true)
+        }
     }
 
     fn animation_rule(
@@ -185,7 +184,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
-            document.style_shared_lock(),
+            &document.shared_style_locks().author,
         )
     }
 
@@ -198,7 +197,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         context.animations.get_transition_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
-            document.style_shared_lock(),
+            &document.shared_style_locks().author,
         )
     }
 
@@ -208,7 +207,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
 
     #[inline]
     fn id(&self) -> Option<&Atom> {
-        unsafe { (*self.element.id_attribute()).as_ref() }
+        // Script can't mutate the element while layout runs.
+        unsafe { self.element.id_attribute_unguarded() }
     }
 
     #[inline(always)]
@@ -228,9 +228,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     where
         F: FnMut(&style::LocalName),
     {
-        for attr in self.element.attrs() {
-            callback(style::values::GenericAtomIdent::cast(attr.local_name()))
-        }
+        self.element
+            .each_attr_name_for_layout(|name| callback(style::values::GenericAtomIdent::cast(name)))
     }
 
     fn each_part<F>(&self, mut callback: F)
@@ -300,11 +299,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     /// Whether this element should match user and content rules.
-    /// We would like to match rules from the same tree in all cases and optimize computation.
-    /// UA Widget is an exception since we could have a pseudo element selector inside it.
+    /// Always true since servo does not have Native Anonymous Content like Firefox.
+    /// All UA widget is encapsulated in shadow tree.
+    /// TODO: Revisit this if we implement NAC like scrollbar.
     #[inline]
     fn matches_user_and_content_rules(&self) -> bool {
-        !self.as_node().node.is_in_ua_widget()
+        true
     }
 
     /// Returns the pseudo-element implemented by this element, if any. In other words,
@@ -365,9 +365,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     fn has_animations(&self, context: &SharedStyleContext) -> bool {
-        // This is not used for pseudo elements currently so we can pass None.
-        self.has_css_animations(context, /* pseudo_element = */ None) ||
-            self.has_css_transitions(context, /* pseudo_element = */ None)
+        // This is not used for pseudo elements currently so we can use the non-pseudo key.
+        let key = AnimationSetKey::new_for_non_pseudo(self.as_node().opaque());
+        self.may_have_animations() &&
+            context
+                .animations
+                .has_active_animations_or_transitions(&key)
     }
 
     fn has_css_animations(
@@ -376,7 +379,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         pseudo_element: Option<PseudoElement>,
     ) -> bool {
         let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
-        context.animations.has_active_animations(&key)
+        self.may_have_animations() && context.animations.has_active_animations(&key)
     }
 
     fn has_css_transitions(
@@ -385,7 +388,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         pseudo_element: Option<PseudoElement>,
     ) -> bool {
         let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
-        context.animations.has_active_transitions(&key)
+        self.may_have_animations() && context.animations.has_active_transitions(&key)
     }
 
     #[inline]
@@ -420,7 +423,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         let element_lang = match override_lang {
             Some(Some(lang)) => lang,
             Some(None) => AtomString::default(),
-            None => AtomString::from(&*self.element.get_lang_for_layout()),
+            None => self.element.get_lang_for_layout(),
         };
         extended_filtering(&element_lang, value)
     }
@@ -429,12 +432,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.is_body_element_of_html_element_root()
     }
 
-    fn synthesize_presentational_hints_for_legacy_attributes<V>(
+    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
         _visited_handling: VisitedHandlingMode,
         hints: &mut V,
     ) where
-        V: Push<ApplicableDeclarationBlock>,
+        V: Push<ApplicableDeclarationBlock<'a>>,
     {
         self.element
             .synthesize_presentational_hints_for_legacy_attributes(hints);
@@ -490,7 +493,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         // As long as this "unopaqued" element does not escape this function, we're not leaking
         // potentially-mutable elements from opaque elements.
         let host = unsafe {
-            let ptr = opaque_host.as_const_ptr::<JSObject>();
+            let ptr = opaque_host.to_ptr().as_ptr() as *const JSObject;
             let untrusted_address = UntrustedNodeAddress::from_id(ptr as usize);
             let node = Node::from_untrusted_node_address(untrusted_address);
             let trusted_address = node.to_trusted_node_address();
@@ -621,8 +624,10 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         };
 
         let text_shaping_needs_recollect = || {
-            if old.clone_direction() != new.clone_direction() ||
-                old.clone_unicode_bidi() != new.clone_unicode_bidi()
+            if !old.writing_mode_equals(new) ||
+                !old.direction_equals(new) ||
+                !old.unicode_bidi_equals(new) ||
+                !old.text_orientation_equals(new)
             {
                 return true;
             }
@@ -644,15 +649,27 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         };
 
         if box_tree_needs_rebuild() {
-            RestyleDamage::from_bits_retain(LayoutDamage::BOX_DAMAGE.bits())
+            RestyleDamage::from_bits_retain(LayoutDamage::BoxDamage.bits())
         } else if text_shaping_needs_recollect() {
-            RestyleDamage::from_bits_retain(LayoutDamage::DESCENDANT_HAS_BOX_DAMAGE.bits())
+            RestyleDamage::from_bits_retain(LayoutDamage::DescendantHasBoxDamage.bits())
         } else {
             // This element needs to be laid out again, but does not have any damage to
             // its box. In the future, we will distinguish between types of damage to the
             // fragment as well.
             RestyleDamage::RELAYOUT
         }
+    }
+
+    fn get_attr(&self, attr: &style::LocalName, namespace: &style::Namespace) -> Option<String> {
+        // All attribute names on HTML elements in HTML docs match ASCII-case-insensitively.
+        // See note in https://html.spec.whatwg.org/multipage/#custom-data-attribute
+        if self.is_html_element_in_html_document() {
+            let attr = &style::LocalName::new(attr.to_ascii_lowercase());
+            self.element.get_attr_val_for_layout(namespace, attr)
+        } else {
+            self.element.get_attr_val_for_layout(namespace, attr)
+        }
+        .map(Into::into)
     }
 }
 
@@ -688,7 +705,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
     #[inline]
     fn pseudo_element_originating_element(&self) -> Option<Self> {
         debug_assert!(self.is_pseudo_element());
-        debug_assert!(!self.matches_user_and_content_rules());
+        // Implemented pseudo-elements only exist inside UA widget shadow trees.
+        debug_assert!(self.as_node().node.is_in_ua_widget());
         self.containing_shadow_host()
     }
 
@@ -747,7 +765,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
             .dom_children()
             .all(|node| match node.node.type_id_for_layout() {
                 NodeTypeId::Element(..) => false,
-                NodeTypeId::CharacterData(CharacterDataTypeId::Text(TextTypeId::Text)) => {
+                NodeTypeId::CharacterData(CharacterDataTypeId::Text(..)) => {
                     node.node.downcast().unwrap().data_for_layout().is_empty()
                 },
                 _ => true,
@@ -809,9 +827,11 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
             NonTSPseudoClass::Indeterminate |
             NonTSPseudoClass::Invalid |
             NonTSPseudoClass::Modal |
+            NonTSPseudoClass::MozInert |
             NonTSPseudoClass::MozMeterOptimum |
             NonTSPseudoClass::MozMeterSubOptimum |
             NonTSPseudoClass::MozMeterSubSubOptimum |
+            NonTSPseudoClass::MozTopmostModal |
             NonTSPseudoClass::Open |
             NonTSPseudoClass::Optional |
             NonTSPseudoClass::OutOfRange |
@@ -842,25 +862,20 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         match self.as_node().node.type_id_for_layout() {
             // https://html.spec.whatwg.org/multipage/#selector-link
             NodeTypeId::Element(ElementTypeId::HTMLElement(
-                HTMLElementTypeId::HTMLAnchorElement,
-            )) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLAreaElement)) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLLinkElement)) => {
-                self.element
-                    .get_attr_val_for_layout(&ns!(), &local_name!("href"))
-                    .is_some()
-            },
+                HTMLElementTypeId::HTMLAnchorElement | HTMLElementTypeId::HTMLAreaElement,
+            )) => self
+                .element
+                .get_attr_val_for_layout(&ns!(), &local_name!("href"))
+                .is_some(),
             _ => false,
         }
     }
 
     #[inline]
     fn has_id(&self, id: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
-        unsafe {
-            (*self.element.id_attribute())
-                .as_ref()
-                .is_some_and(|atom| case_sensitivity.eq_atom(atom, id))
-        }
+        self.element
+            .id_attribute()
+            .is_some_and(|atom| case_sensitivity.eq_atom(&atom, id))
     }
 
     #[inline]
@@ -913,10 +928,10 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
 
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
-        if !parent_flags.is_empty() {
-            if let Some(p) = self.as_node().parent_element() {
-                p.element.insert_selector_flags(flags);
-            }
+        if !parent_flags.is_empty() &&
+            let Some(p) = self.as_node().parent_element()
+        {
+            p.element.insert_selector_flags(flags);
         }
     }
 

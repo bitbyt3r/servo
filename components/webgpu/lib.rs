@@ -8,12 +8,9 @@ use log::warn;
 use servo_base::generic_channel::{self, GenericReceiver};
 use webgpu_traits::{WebGPU, WebGPUMsg};
 use wgpu_thread::WGPU;
-pub use {wgpu_core as wgc, wgpu_types as wgt};
 
 mod poll_thread;
 mod wgpu_thread;
-
-use std::borrow::Cow;
 
 use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager};
 use servo_config::pref;

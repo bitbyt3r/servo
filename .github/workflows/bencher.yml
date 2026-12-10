@@ -8,7 +8,7 @@ on:
         type: string
       profile:
         required: false
-        default: "release"
+        default: "checked-release"
         type: string
       compressed-file-path:
         required: false
@@ -34,6 +34,10 @@ on:
         required: false
         default: false
         type: boolean
+      perf-analysis:
+        required: false
+        default: false
+        type: boolean
       force-github-hosted-runner:
         required: false
         type: boolean
@@ -49,6 +53,7 @@ jobs:
   # Runs the underlying job (“workload”) on a self-hosted runner if available,
   # with the help of a `runner-select` job and a `runner-timeout` job.
   runner-select:
+    if: github.repository == 'servo/servo'
     runs-on: ubuntu-24.04
     outputs:
       unique-id: ${{ steps.select.outputs.unique-id }}
@@ -58,7 +63,7 @@ jobs:
     steps:
       - name: Runner select
         id: select
-        uses: servo/ci-runners/actions/runner-select@f0b81b95522256c64ee207b4236ec71fc23b99a1
+        uses: servo/ci-runners/actions/runner-select@b42c96524cdd72126255602c69c4ad649c750ebf
         with:
           GITHUB_TOKEN: ${{ github.token }}
           github-hosted-runner-label: ubuntu-22.04
@@ -72,12 +77,13 @@ jobs:
           force-github-hosted-runner: ${{ !(inputs.speedometer || inputs.dromaeo) || inputs.force-github-hosted-runner }}
 
   bencher:
+    if: github.repository == 'servo/servo'
     needs:
       - runner-select
     name: Bencher (${{ inputs.target }}) [${{ needs.runner-select.outputs.unique-id }}]
     runs-on: ${{ needs.runner-select.outputs.selected-runner-label }}
     steps:
-      - uses: servo/ci-runners/actions/checkout@f0b81b95522256c64ee207b4236ec71fc23b99a1
+      - uses: servo/ci-runners/actions/checkout@b42c96524cdd72126255602c69c4ad649c750ebf
       - uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.profile }}-binary-${{ inputs.target }}
@@ -89,19 +95,11 @@ jobs:
       - name: unPackage binary (unzip)
         if: ${{ inputs.compressed-file-path != '' && !contains(inputs.compressed-file-path, '.tar.gz') }}
         run: unzip ${{ inputs.compressed-file-path }}
-      - name: Setup Python
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: ./.github/actions/setup-python
-      - name: Change Mirror Priorities
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: ./.github/actions/apt-mirrors
-      - name: Bootstrap dependencies
-        if: ${{ runner.environment != 'self-hosted' && (inputs.speedometer || inputs.dromaeo) }}
+      - uses: $/.github/actions/setup-ci
         timeout-minutes: 30
-        run: |
-          sudo apt update
-          sudo apt install -qy --no-install-recommends mesa-vulkan-drivers
-          ./mach bootstrap --yes --skip-lints --skip-nextest
+        with:
+          llvm: ${{ inputs.file-size == true && inputs.profile == 'production' }}
+          bootstrap: ${{ (inputs.speedometer || inputs.dromaeo) && 'hosted' || 'skip' }}
       - uses: bencherdev/bencher@main
       - name: File size
         if: ${{ inputs.file-size == true }}
@@ -109,14 +107,6 @@ jobs:
             ./etc/ci/bencher.py filesize ${{ inputs.binary-path }} ${{ inputs.target }}-${{ inputs.profile }} --bmf-output size.json
             echo "SERVO_FILE_SIZE_RESULT=size.json" >> "$GITHUB_ENV"
       # We'll additionally strip and measure the size of the binary when using production profile
-      - name: Install LLVM
-        if: ${{ inputs.file-size == true && inputs.profile == 'production' }}
-        uses: KyleMayes/install-llvm-action@v2
-        with:
-          version: "17"
-      - name: Install llvm-strip dependency
-        if: ${{ inputs.file-size == true && inputs.profile == 'production' }}
-        run: sudo apt install libncurses5
       - name: File size (llvm stripped)
         if: ${{ inputs.file-size == true && inputs.profile == 'production' }}
         run: |
@@ -169,3 +159,14 @@ jobs:
           bencher run --adapter json --file b.json \
             --project ${{ env.BENCHER_PROJECT }} --token ${{ secrets.BENCHER_API_TOKEN }} --testbed "$testbed" \
             $RUN_BENCHER_OPTIONS
+
+  # Runs the page-load benchmark using servo/perf-analysis-tools.
+  perf-analysis:
+    if: ${{ github.repository == 'servo/servo' && (inputs.perf-analysis) }}
+    name: Perf analysis
+    uses: ./.github/workflows/perf-analysis.yml
+    secrets: inherit
+    with:
+      profile: ${{ inputs.profile }}
+      # Reuse the servoshell built with `tracing-perfetto` instead of building again.
+      servo-binary-artifact: ${{ inputs.profile }}-binary-linux-tracing

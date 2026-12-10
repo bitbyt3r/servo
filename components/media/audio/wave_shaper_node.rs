@@ -2,11 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::any::Any;
+
 use malloc_size_of_derive::MallocSizeOf;
 use speexdsp_resampler::State as SpeexResamplerState;
 
+use crate::audio_node::{AudioNodeEngine, AudioNodeType, BlockInfo, ChannelInfo};
 use crate::block::{Chunk, FRAMES_PER_BLOCK_USIZE};
-use crate::node::{AudioNodeEngine, AudioNodeType, BlockInfo, ChannelInfo};
 
 #[derive(Clone, Debug, PartialEq, MallocSizeOf)]
 pub enum OverSampleType {
@@ -182,9 +184,9 @@ impl AudioNodeEngine for WaveShaperNode {
                 );
 
                 debug_assert!(
-                    out_len == 128 * sampling_factor,
+                    out_len == FRAMES_PER_BLOCK_USIZE * sampling_factor,
                     "Expected {} samples in output after upsampling, got: {}",
-                    128 * sampling_factor,
+                    FRAMES_PER_BLOCK_USIZE * sampling_factor,
                     out_len
                 );
 
@@ -198,8 +200,9 @@ impl AudioNodeEngine for WaveShaperNode {
                 );
 
                 debug_assert!(
-                    out_len == 128,
-                    "Expected 128 samples in output after downsampling, got {}",
+                    out_len == FRAMES_PER_BLOCK_USIZE,
+                    "Expected {} samples in output after downsampling, got {}",
+                    FRAMES_PER_BLOCK_USIZE,
                     out_len
                 );
             }
@@ -208,6 +211,10 @@ impl AudioNodeEngine for WaveShaperNode {
         }
 
         inputs
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
     }
 
     make_message_handler!(WaveShaperNode: handle_waveshaper_message);

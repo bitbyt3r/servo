@@ -7,39 +7,33 @@ use std::ffi::c_void;
 use std::fmt;
 
 use embedder_traits::UntrustedNodeAddress;
-use js::rust::HandleValue;
-use layout_api::ElementsFromPointFlags;
-use rustc_hash::FxBuildHasher;
+use js::context::JSContext;
+use layout_api::HitTestFlags;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, ErrorResult};
-use script_bindings::script_runtime::{CanGc, JSContext};
 use servo_arc::Arc;
 use servo_config::pref;
 use style::media_queries::MediaList;
 use style::shared_lock::{SharedRwLock as StyleSharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::stylesheets::{Stylesheet, StylesheetContents};
-use stylo_atoms::Atom;
 use webrender_api::units::LayoutPoint;
 
+use crate::css::stylesheet_set::StylesheetSetRef;
 use crate::dom::Document;
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
-use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
-use crate::dom::bindings::conversions::{ConversionResult, SafeFromJSValConvertible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::{Dom, DomRoot};
-use crate::dom::bindings::trace::HashMapTracedValues;
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
+use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
-use crate::dom::node::{self, Node, VecPreOrderInsertionHelper};
-use crate::dom::shadowroot::ShadowRoot;
-use crate::dom::types::{CSSStyleSheet, EventTarget};
+use crate::dom::node::{self, Node};
+use crate::dom::types::{CSSStyleSheet, EventTarget, ShadowRoot};
 use crate::dom::window::Window;
-use crate::stylesheet_set::StylesheetSetRef;
 
 /// Stylesheet could be constructed by a CSSOM object CSSStylesheet or parsed
 /// from HTML element such as `<style>` or `<link>`.
@@ -51,9 +45,9 @@ pub(crate) enum StylesheetSource {
 }
 
 impl StylesheetSource {
-    pub(crate) fn get_cssom_object(&self) -> Option<DomRoot<CSSStyleSheet>> {
+    pub(crate) fn get_cssom_object(&self, cx: &mut JSContext) -> Option<DomRoot<CSSStyleSheet>> {
         match self {
-            StylesheetSource::Element(el) => el.upcast::<Node>().get_cssom_stylesheet(),
+            StylesheetSource::Element(el) => el.upcast::<Node>().get_cssom_stylesheet(cx),
             StylesheetSource::Constructed(ss) => Some(ss.as_rooted()),
         }
     }
@@ -122,22 +116,59 @@ impl ::style::stylesheets::StylesheetInDocument for ServoStylesheetInDocument {
 
 // https://w3c.github.io/webcomponents/spec/shadow/#extensions-to-the-documentorshadowroot-mixin
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct DocumentOrShadowRoot {
     window: Dom<Window>,
+    custom_element_registry: MutNullableDom<CustomElementRegistry>,
 }
 
 impl DocumentOrShadowRoot {
     pub(crate) fn new(window: &Window) -> Self {
         Self {
             window: Dom::from_ref(window),
+            custom_element_registry: MutNullableDom::new(None),
         }
     }
 
+    /// <https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry>
+    pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
+        self.custom_element_registry.get()
+    }
+
+    pub(crate) fn set_custom_element_registry(&self, registry: Option<&CustomElementRegistry>) {
+        self.custom_element_registry.set(registry);
+    }
+
+    /// Retarget the result of `elementsFromPoint` or `elementFromPoint` according to the
+    /// resolution in <https://github.com/w3c/csswg-drafts/issues/556>.
+    pub(crate) fn retarget_hit_test_result(
+        &self,
+        this: &Node,
+        node: &Node,
+    ) -> Option<DomRoot<Element>> {
+        let retargeted_node =
+            DomRoot::downcast::<Node>(node.upcast::<EventTarget>().retarget(this.upcast()))?;
+        DomRoot::downcast::<Element>(retargeted_node.clone()).or_else(|| {
+            let parent_node = retargeted_node.GetParentNode()?;
+
+            // This node has already been retargeted, but if it is the direct descendant of
+            // a shadow root and it isn't an element, the only reasonable thing to return is
+            // the shadow host (even though that is outside of `this`.) This is a surprising
+            // behavior, but this is what browsers do.
+            if let Some(shadow_root) = parent_node.downcast::<ShadowRoot>() {
+                Some(shadow_root.Host())
+            } else {
+                retargeted_node.GetParentElement()
+            }
+        })
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>
     #[expect(unsafe_code)]
-    // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint
     pub(crate) fn element_from_point(
         &self,
+        cx: &mut JSContext,
+        this: &Node,
         x: Finite<f64>,
         y: Finite<f64>,
         document_element: Option<DomRoot<Element>>,
@@ -155,10 +186,11 @@ impl DocumentOrShadowRoot {
             return None;
         }
 
-        let results = self
+        let flags = HitTestFlags::empty();
+        let result = self
             .window
-            .elements_from_point_query(LayoutPoint::new(x, y), ElementsFromPointFlags::empty());
-        let Some(result) = results.first() else {
+            .elements_from_point_query(cx, flags, LayoutPoint::new(x, y));
+        let Some(result) = result.items.first() else {
             return document_element;
         };
 
@@ -166,20 +198,16 @@ impl DocumentOrShadowRoot {
         // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
         let address = UntrustedNodeAddress(result.node.0 as *const c_void);
         let node = unsafe { node::from_untrusted_node_address(address) };
-        DomRoot::downcast::<Element>(node.clone()).or_else(|| {
-            let parent_node = node.GetParentNode()?;
-            if let Some(shadow_root) = parent_node.downcast::<ShadowRoot>() {
-                Some(shadow_root.Host())
-            } else {
-                node.GetParentElement()
-            }
-        })
+
+        self.retarget_hit_test_result(this, &node)
     }
 
+    /// <https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint>
     #[expect(unsafe_code)]
-    // https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint
     pub(crate) fn elements_from_point(
         &self,
+        cx: &mut JSContext,
+        this: &Node,
         x: Finite<f64>,
         y: Finite<f64>,
         document_element: Option<DomRoot<Element>>,
@@ -198,29 +226,48 @@ impl DocumentOrShadowRoot {
             return vec![];
         }
 
-        // Step 1 and Step 3
-        let nodes = self
+        // Step 1: Let sequence be a new empty sequence.
+        // Step 3: For each box in the viewport, in paint order, starting with the topmost
+        // box, that would be a target for hit testing at coordinates x,y even if nothing
+        // would be overlapping it, when applying the transforms that apply to the
+        // descendants of the viewport, append the associated element to sequence.
+        let flags = HitTestFlags::empty();
+        let result = self
             .window
-            .elements_from_point_query(LayoutPoint::new(x, y), ElementsFromPointFlags::FindAll);
-        let mut elements: Vec<DomRoot<Element>> = nodes
+            .elements_from_point_query(cx, flags, LayoutPoint::new(x, y));
+
+        let mut elements: Vec<_> = result
+            .items
             .iter()
             .flat_map(|result| {
                 // SAFETY: This is safe because `Self::query_elements_from_point` has ensured that
                 // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
                 let address = UntrustedNodeAddress(result.node.0 as *const c_void);
                 let node = unsafe { node::from_untrusted_node_address(address) };
-                DomRoot::downcast::<Element>(node)
+                self.retarget_hit_test_result(this, &node)
             })
             .collect();
 
-        // Step 4
-        if let Some(root_element) = document_element {
-            if elements.last() != Some(&root_element) {
-                elements.push(root_element);
+        // Now remove consecutive duplicates. This isn't in the specification, but it
+        // follows browser behavior. See https://github.com/w3c/csswg-drafts/issues/556.
+        let mut last_seen = None;
+        elements.retain(|element| {
+            if Some(element) == last_seen.as_ref() {
+                return false;
             }
+            last_seen = Some(element.clone());
+            true
+        });
+
+        // Step 4: If the document has a root element, and the last item in sequence is
+        // not the root element, append the root element to sequence.
+        if let Some(root_element) = document_element &&
+            elements.last() != Some(&root_element)
+        {
+            elements.push(root_element);
         }
 
-        // Step 5
+        // Step 5: Return sequence.
         elements
     }
 
@@ -307,74 +354,21 @@ impl DocumentOrShadowRoot {
 
         match insertion_point {
             Some(ip) => {
-                stylesheets.insert_stylesheet_before(None, sheet, ip, &guard);
+                stylesheets.insert_stylesheet_before(sheet, ip, &guard);
             },
             None => {
-                stylesheets.append_stylesheet(None, sheet, &guard);
+                stylesheets.append_stylesheet(sheet, &guard);
             },
         }
     }
 
-    /// Remove any existing association between the provided id/name and any elements in this document.
-    pub(crate) fn unregister_named_element(
-        &self,
-        id_map: &DomRefCell<HashMapTracedValues<Atom, Vec<Dom<Element>>, FxBuildHasher>>,
-        to_unregister: &Element,
-        id: &Atom,
-    ) {
-        debug!(
-            "Removing named element {:p}: {:p} id={}",
-            self, to_unregister, id
-        );
-        let mut id_map = id_map.borrow_mut();
-        let is_empty = match id_map.get_mut(id) {
-            None => false,
-            Some(elements) => {
-                let position = elements
-                    .iter()
-                    .position(|element| &**element == to_unregister)
-                    .expect("This element should be in registered.");
-                elements.remove(position);
-                elements.is_empty()
-            },
-        };
-        if is_empty {
-            id_map.remove(id);
-        }
-    }
-
-    /// Associate an element present in this document with the provided id/name.
-    pub(crate) fn register_named_element(
-        &self,
-        id_map: &DomRefCell<HashMapTracedValues<Atom, Vec<Dom<Element>>, FxBuildHasher>>,
-        element: &Element,
-        id: &Atom,
-        root: DomRoot<Node>,
-    ) {
-        debug!("Adding named element {:p}: {:p} id={}", self, element, id);
-        assert!(
-            element.upcast::<Node>().is_in_a_document_tree() ||
-                element.upcast::<Node>().is_in_a_shadow_tree()
-        );
-        assert!(!id.is_empty());
-        let mut id_map = id_map.borrow_mut();
-        let elements = id_map.entry(id.clone()).or_default();
-        elements.insert_pre_order(element, &root);
-    }
-
-    /// Inner part of adopted stylesheet. We are setting it by, assuming it is a FrozenArray
-    /// instead of an ObservableArray. Thus, it would have a completely different workflow
-    /// compared to the spec. The workflow here is actually following Gecko's implementation
-    /// of AdoptedStylesheet before the implementation of ObservableArray.
-    ///
-    /// The main purpose from this function is to set the `&mut adopted_stylesheet` to match
-    /// `incoming_stylesheet` and update the corresponding Styleset in a Document or a ShadowRoot.
-    /// In case of duplicates, the setter will respect the last duplicates.
-    ///
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
-    // TODO: Handle duplicated adoptedstylesheet correctly, Stylo is preventing duplicates inside a
-    //       Stylesheet Set. But this is not ideal. https://bugzilla.mozilla.org/show_bug.cgi?id=1978755
-    fn set_adopted_stylesheet(
+    ///
+    /// To replace the DOM-side adopted stylesheet list:
+    /// 1. Validate each incoming stylesheet against the owner document.
+    /// 2. Remove the old effective constructed stylesheets from the style set.
+    /// 3. Rebuild the effective constructed stylesheet order from `incoming_stylesheets`.
+    fn set_adopted_stylesheets(
         adopted_stylesheets: &mut Vec<Dom<CSSStyleSheet>>,
         incoming_stylesheets: &[Dom<CSSStyleSheet>],
         owner: &StyleSheetListOwner,
@@ -388,11 +382,14 @@ impl DocumentOrShadowRoot {
             StyleSheetListOwner::ShadowRoot(root) => root.owner_doc(),
         };
 
-        for sheet in incoming_stylesheets.iter() {
+        for sheet in incoming_stylesheets {
             // > If value’s constructed flag is not set, or its constructor document is not equal
             // > to this DocumentOrShadowRoot’s node document, throw a "NotAllowedError" DOMException.
             if !sheet.constructor_document_matches(owner_doc) {
-                return Err(Error::NotAllowed(None));
+                return Err(Error::NotAllowed(Some(
+                    "Stylesheet is not constructed or its constructor document does not match"
+                        .into(),
+                )));
             }
         }
 
@@ -401,8 +398,6 @@ impl DocumentOrShadowRoot {
 
         // Remove the old stylesheets from the StyleSet. This workflow is limited by utilities
         // Stylo StyleSet given to us.
-        // TODO(stevennovaryo): we could optimize this by maintaining the longest common prefix
-        //                      but we should consider the implementation of ObservableArray as well.
         for sheet_to_remove in adopted_stylesheets.iter() {
             // Check for duplicates, only proceed with the removal if the stylesheet is not removed yet.
             if stylesheet_remove_set.insert(sheet_to_remove) {
@@ -419,7 +414,7 @@ impl DocumentOrShadowRoot {
 
         // Readd all stylesheet to the StyleSet. This workflow is limited by the utilities
         // Stylo StyleSet given to us.
-        for sheet in incoming_stylesheets.iter() {
+        for sheet in incoming_stylesheets {
             // Check for duplicates.
             if !stylesheet_add_set.insert(sheet) {
                 // The idea is that this case is rare, so we pay the price of removing the
@@ -437,36 +432,61 @@ impl DocumentOrShadowRoot {
         }
 
         *adopted_stylesheets = incoming_stylesheets.to_vec();
-
         Ok(())
     }
 
-    /// Set adoptedStylesheet given a js value by converting and passing the converted
-    /// values to the inner [DocumentOrShadowRoot::set_adopted_stylesheet].
-    pub(crate) fn set_adopted_stylesheet_from_jsval(
-        context: JSContext,
+    /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
+    pub(crate) fn on_set_adopted_stylesheets(
         adopted_stylesheets: &mut Vec<Dom<CSSStyleSheet>>,
-        incoming_value: HandleValue,
+        value: &CSSStyleSheet,
+        index: u32,
         owner: &StyleSheetListOwner,
-        can_gc: CanGc,
     ) -> ErrorResult {
-        let maybe_stylesheets =
-            Vec::<DomRoot<CSSStyleSheet>>::safe_from_jsval(context, incoming_value, (), can_gc);
+        rooted_vec!(let mut incoming_stylesheets <- adopted_stylesheets.iter().cloned());
+        incoming_stylesheets.insert(index as usize, Dom::from_ref(value));
+        Self::set_adopted_stylesheets(adopted_stylesheets, &incoming_stylesheets, owner)
+    }
 
-        match maybe_stylesheets {
-            Ok(ConversionResult::Success(stylesheets)) => {
-                rooted_vec!(let stylesheets <- stylesheets.iter().map(|s| s.as_traced()));
+    /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
+    pub(crate) fn on_delete_adopted_stylesheets(
+        adopted_stylesheets: &mut Vec<Dom<CSSStyleSheet>>,
+        index: u32,
+        owner: &StyleSheetListOwner,
+    ) -> ErrorResult {
+        rooted_vec!(let mut incoming_stylesheets <- adopted_stylesheets.iter().cloned());
+        incoming_stylesheets.remove(index as usize);
+        Self::set_adopted_stylesheets(adopted_stylesheets, &incoming_stylesheets, owner)
+    }
 
-                DocumentOrShadowRoot::set_adopted_stylesheet(
-                    adopted_stylesheets,
-                    &stylesheets,
-                    owner,
-                )
-            },
-            Ok(ConversionResult::Failure(msg)) => Err(Error::Type(msg.into_owned())),
-            Err(_) => Err(Error::Type(
-                c"The provided value is not a sequence of 'CSSStylesheet'.".to_owned(),
-            )),
+    /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement>
+    pub(crate) fn get_fullscreen_element(
+        node: &Node,
+        fullscreen_element: Option<DomRoot<Element>>,
+    ) -> Option<DomRoot<Element>> {
+        // Step 1. If this is a shadow root and its host is not connected, then return null.
+        if let Some(shadow_root) = node.downcast::<ShadowRoot>() &&
+            !shadow_root.Host().is_connected()
+        {
+            return None;
         }
+
+        // Step 2. Let candidate be the result of retargeting fullscreen element against this.
+        let retargeted = fullscreen_element?
+            .upcast::<EventTarget>()
+            .retarget(node.upcast());
+        // It's safe to unwrap downcasting to `Element` because `retarget` either returns `fullscreen_element` or a host of `fullscreen_element` and hosts are always elements.
+        let candidate = DomRoot::downcast::<Element>(retargeted).unwrap();
+
+        // Step 3. If candidate and this are in the same tree, then return candidate.
+        if *candidate
+            .upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty()) ==
+            *node
+        {
+            return Some(candidate);
+        }
+
+        // Step 4. Return null.
+        None
     }
 }

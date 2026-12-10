@@ -61,15 +61,12 @@ mod from_embedder {
                 Self::LogEntry(..) => target!("LogEntry"),
                 Self::NewWebView(..) => target!("NewWebView"),
                 Self::CloseWebView(..) => target!("CloseWebView"),
-                Self::SendError(..) => target!("SendError"),
-                Self::FocusWebView(..) => target!("FocusWebView"),
-                Self::BlurWebView => target!("BlurWebView"),
+                Self::SetWebViewHasSystemFocus(..) => target!("SetWebViewHasSystemFocus"),
                 Self::ForwardInputEvent(_webview_id, event, ..) => event.log_target(),
                 Self::RefreshCursor(..) => target!("RefreshCursor"),
-                Self::ToggleProfiler(..) => target!("EnableProfiler"),
                 Self::ExitFullScreen(_) => target!("ExitFullScreen"),
                 Self::MediaSessionAction(_) => target!("MediaSessionAction"),
-                Self::SetWebViewThrottled(_, _) => target!("SetWebViewThrottled"),
+                Self::SetWebViewHidden(_, _) => target!("SetWebViewHidden"),
                 Self::SetScrollStates(..) => target!("SetScrollStates"),
                 Self::PaintMetric(..) => target!("PaintMetric"),
                 Self::EvaluateJavaScript(..) => target!("EvaluateJavaScript"),
@@ -84,6 +81,10 @@ mod from_embedder {
                 Self::UserContentManagerAction(..) => target!("UserContentManagerAction"),
                 Self::UpdatePinchZoomInfos(..) => target!("UpdatePinchZoomInfos"),
                 Self::SetAccessibilityActive(..) => target!("SetAccessibilityActive"),
+                Self::ForwardAccessibilityAction(..) => target!("ForwardAccessibilityAction"),
+                Self::ClearSessionHistory(..) => target!("ClearHistory"),
+                Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
+                Self::StoreCacheToDisk(..) => target!("StoreCacheToDisk"),
             }
         }
     }
@@ -123,6 +124,9 @@ mod from_script {
     impl LogTarget for servo_constellation_traits::ScriptToConstellationMessage {
         fn log_target(&self) -> &'static str {
             match self {
+                Self::ConnectSharedWorker(..) => target!("ConnectSharedWorker"),
+                Self::ServiceWorkerStateUpdateDone(..) => target!("ServiceWorkerStateUpdateDone"),
+                Self::ServiceWorkerAlgorithm(..) => target!("ServiceWorkerAlgorithm"),
                 Self::CompleteMessagePortTransfer(..) => target!("CompleteMessagePortTransfer"),
                 Self::MessagePortTransferResult(..) => target!("MessagePortTransferResult"),
                 Self::NewMessagePort(..) => target!("NewMessagePort"),
@@ -145,6 +149,15 @@ mod from_script {
                 Self::UnregisterInterest(..) => target!("UnregisterInterest"),
                 Self::BroadcastStorageEvent(..) => target!("BroadcastStorageEvent"),
                 Self::ChangeRunningAnimationsState(..) => target!("ChangeRunningAnimationsState"),
+                Self::RegisterWorkerAnimationFrameProvider(..) => {
+                    target!("RegisterWorkerAnimationFrameProvider")
+                },
+                Self::UnregisterWorkerAnimationFrameProvider(..) => {
+                    target!("UnregisterWorkerAnimationFrameProvider")
+                },
+                Self::ChangeWorkerAnimationFrameProviderState(..) => {
+                    target!("ChangeWorkerAnimationFrameProviderState")
+                },
                 Self::CreateCanvasPaintThread(..) => target!("CreateCanvasPaintThread"),
                 Self::FocusAncestorBrowsingContextsForFocusingSteps(..) => {
                     target!("FocusAncestorBrowsingContextsForFocusingSteps")
@@ -153,8 +166,13 @@ mod from_script {
                 Self::GetTopForBrowsingContext(..) => target!("GetTopForBrowsingContext"),
                 Self::GetBrowsingContextInfo(..) => target!("GetBrowsingContextInfo"),
                 Self::GetDocumentOrigin(..) => target!("GetDocumentOrigin"),
+                Self::IsCurrentlyFullyActive(..) => target!("IsCurrentlyFullyActive"),
+                Self::GetDocumentOriginDetails(..) => {
+                    target!("GetDocumentOriginDetails")
+                },
+                Self::GetChildBrowsingContextCount(..) => target!("GetChildBrowsingContextCount"),
                 Self::GetChildBrowsingContextId(..) => target!("GetChildBrowsingContextId"),
-                Self::LoadComplete => target!("LoadComplete"),
+                Self::LoadFinished { .. } => target!("LoadFinished"),
                 Self::LoadUrl(..) => target!("LoadUrl"),
                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
                 Self::PostMessage { .. } => target!("PostMessage"),
@@ -164,19 +182,16 @@ mod from_script {
                 Self::ReplaceHistoryState(..) => target!("ReplaceHistoryState"),
                 Self::JointSessionHistoryLength(..) => target!("JointSessionHistoryLength"),
                 Self::RemoveIFrame(..) => target!("RemoveIFrame"),
-                Self::SetThrottledComplete(..) => target!("SetThrottledComplete"),
                 Self::ScriptLoadedURLInIFrame(..) => target!("ScriptLoadedURLInIFrame"),
                 Self::ScriptNewIFrame(..) => target!("ScriptNewIFrame"),
                 Self::CreateAuxiliaryWebView(..) => target!("ScriptNewAuxiliary"),
                 Self::ActivateDocument => target!("ActivateDocument"),
-                Self::SetDocumentState(..) => target!("SetDocumentState"),
                 Self::SetFinalUrl(..) => target!("SetFinalUrl"),
                 Self::LogEntry(..) => target!("LogEntry"),
                 Self::DiscardDocument => target!("DiscardDocument"),
                 Self::DiscardTopLevelBrowsingContext => target!("DiscardTopLevelBrowsingContext"),
                 Self::PipelineExited => target!("PipelineExited"),
                 Self::ForwardDOMMessage(..) => target!("ForwardDOMMessage"),
-                Self::ScheduleJob(..) => target!("ScheduleJob"),
                 Self::MediaSessionEvent(..) => target!("MediaSessionEvent"),
                 #[cfg(feature = "webgpu")]
                 Self::RequestAdapter(..) => target!("RequestAdapter"),
@@ -193,6 +208,9 @@ mod from_script {
                 Self::TriggerGarbageCollection => target!("TriggerGarbageCollection"),
                 Self::AcquireWakeLock(..) => target!("AcquireWakeLock"),
                 Self::ReleaseWakeLock(..) => target!("ReleaseWakeLock"),
+                Self::AddTupleToUpgradeInsecureNavigationsSet(..) => {
+                    target!("AddTupleToUpgradeInsecureNavigationsSet")
+                },
             }
         }
     }

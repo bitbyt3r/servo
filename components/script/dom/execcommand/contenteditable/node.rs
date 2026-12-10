@@ -3,56 +3,87 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::ops::Deref;
 
+use cssparser::color::OPAQUE;
 use html5ever::local_name;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
+use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::inheritance::Castable;
+use style::attr::parse_legacy_color;
 use style::values::specified::box_::DisplayOutside;
 
+use crate::dom::Document;
 use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::NodeTypeId;
-use crate::dom::bindings::root::{DomRoot, DomSlice};
+use crate::dom::bindings::root::{DomRoot, DomSlice, UnrootedDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
-use crate::dom::element::Element;
+use crate::dom::element::{AdjacentPosition, Element};
 use crate::dom::execcommand::basecommand::{CommandName, CssPropertyName};
+use crate::dom::execcommand::commands::forecolor::serialize_to_simple_color;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllielement::HTMLLIElement;
-use crate::dom::node::{Node, NodeTraits, ShadowIncluding};
+use crate::dom::html::htmlolistelement::HTMLOListElement;
+use crate::dom::html::htmlulistelement::HTMLUListElement;
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::text::Text;
-use crate::script_runtime::CanGc;
 
-pub(crate) enum NodeOrString {
+pub(crate) enum NodeOrString<'a> {
     String(String),
-    Node(DomRoot<Node>),
+    Node(UnrootedDom<'a, Node>),
 }
 
-impl NodeOrString {
-    fn name(&self) -> &str {
-        match self {
-            NodeOrString::String(str_) => str_,
-            NodeOrString::Node(node) => node
-                .downcast::<Element>()
-                .map(|element| element.local_name().as_ref())
-                .unwrap_or_default(),
-        }
+impl<'a> NodeOrString<'a> {
+    pub(crate) fn from_node(node: &Node, no_gc: &'a NoGC) -> NodeOrString<'a> {
+        NodeOrString::Node(UnrootedDom::from_ref(node, no_gc))
     }
 
-    fn as_node(&self) -> Option<DomRoot<Node>> {
+    fn as_node(&self) -> Option<UnrootedDom<'a, Node>> {
         match self {
             NodeOrString::String(_) => None,
             NodeOrString::Node(node) => Some(node.clone()),
         }
     }
 }
+
+// This is a macro instead of a method on `NodeOrString` since `UnrootedDom::downcast`
+// would result in `element` being a temporary referenced value. Therefore, it wouldn't
+// be possible to return its localname as `&str`. Instead, we need to compare immediately
+// when we have the element referenced, which is why we have to duplicate the `matches!`.
+macro_rules! node_or_string_matches_name(
+    ( $node_or_string:ident, $pattern:pat $(if $guard:expr)? $(,)? ) => (
+        match $node_or_string {
+            NodeOrString::String(ref str_) => matches!(str_.as_ref(), $pattern),
+            NodeOrString::Node(ref node) => UnrootedDom::downcast::<Element>(node.clone())
+                .map(|element| matches!(element.local_name().as_ref(), $pattern))
+                .unwrap_or_default(),
+        }
+    );
+);
+
+macro_rules! node_matches_local_name(
+    ( $node:ident, $pattern:pat $(if $guard:expr)? $(,)? ) => (
+        $node.downcast::<Element>().is_some_and(|element|
+            matches!(
+                *element.local_name(),
+                $pattern
+            )
+        )
+    );
+);
+
+pub(crate) use node_matches_local_name;
 
 /// <https://w3c.github.io/editing/docs/execCommand/#prohibited-paragraph-child-name>
 const PROHIBITED_PARAGRAPH_CHILD_NAMES: [&str; 47] = [
@@ -122,74 +153,90 @@ fn is_element_with_inline_contents(element: &Node) -> bool {
 }
 
 /// <https://w3c.github.io/editing/docs/execCommand/#preserving-ranges>
-pub(crate) fn move_preserving_ranges<Move>(cx: &mut JSContext, node: &Node, mut move_: Move)
+pub(crate) fn move_preserving_ranges<Move, Return>(cx: &mut JSContext, node: &Node, mut move_: Move)
 where
-    Move: FnMut(&mut JSContext) -> Fallible<DomRoot<Node>>,
+    Move: FnMut(&mut JSContext) -> Fallible<Return>,
 {
     // Step 1. Let node be the moved node, old parent and old index be the old parent
     // (which may be null) and index, and new parent and new index be the new parent and index.
     let old_parent = node.GetParentNode();
     let old_index = node.index();
 
+    let selection = node
+        .owner_document()
+        .GetSelection(cx)
+        .expect("Must always have a selection");
+    let active_range = selection
+        .active_range(cx)
+        .expect("Must always have an active range");
+
+    // Selection is currently implemented as a live range (not great!), which means that
+    // we need to record the old boundary point (container and offset) before actually
+    // performing the move operation and then apply the editing spec's range update
+    // algorithm to this original boundary point.
+    let start_container = active_range.start_container();
+    let start_offset = active_range.start_offset();
+    let end_container = active_range.end_container();
+    let end_offset = active_range.end_offset();
+
+    let should_adjust_start = !node.is_inclusive_ancestor_of(&start_container);
+    let should_adjust_end = !node.is_inclusive_ancestor_of(&end_container);
+
     if move_(cx).is_err() {
         unreachable!("Must always be able to move");
     }
 
-    let Some(selection) = node.owner_document().GetSelection(CanGc::from_cx(cx)) else {
-        return;
-    };
-    let Some(active_range) = selection.active_range() else {
-        return;
-    };
-
     let new_parent = node.GetParentNode().expect("Must always have a new parent");
     let new_index = node.index();
 
-    let mut start_node = active_range.start_container();
-    let mut start_offset = active_range.start_offset();
-    let mut end_node = active_range.end_container();
-    let mut end_offset = active_range.end_offset();
-
-    // Step 2. If a boundary point's node is the same as or a descendant of node, leave it unchanged, so it moves to the new location.
-    //
-    // From the spec:
-    // > This is actually implicit, but I state it anyway for completeness.
-
-    // Step 3. If a boundary point's node is new parent and its offset is greater than new index, add one to its offset.
-    if start_node == new_parent && start_offset > new_index {
-        start_offset += 1;
-    }
-    if end_node == new_parent && end_offset > new_index {
-        end_offset += 1;
-    }
-
-    if let Some(old_parent) = old_parent {
-        // Step 4. If a boundary point's node is old parent and its offset is old index or old index + 1,
-        // set its node to new parent and add new index − old index to its offset.
-        if start_node == old_parent && (start_offset == old_index || start_offset == old_index + 1)
-        {
-            start_node = new_parent.clone();
-            start_offset += new_index;
-            start_offset -= old_index;
-        }
-        if end_node == old_parent && (end_offset == old_index || end_offset == old_index + 1) {
-            end_node = new_parent;
-            end_offset += new_index;
-            end_offset -= old_index;
+    let adjust_boundary_point = |mut container, mut offset, should_adjust: bool| {
+        // Step 2. If a boundary point's node is the same as or a descendant of node, leave it
+        // unchanged, so it moves to the new location.
+        //
+        // From the spec:
+        // > This is actually implicit, but I state it anyway for completeness.
+        //
+        // However, this does not seem to be implicit for text nodes that are partially/fully
+        // selected. In these cases, we shouldn't update the offsets to the new parent, but
+        // instead retain them on the original text node. Therefore, if that's the case,
+        // update them here and immediately return.
+        if !should_adjust {
+            return (container, offset);
         }
 
-        // Step 5. If a boundary point's node is old parent and its offset is greater than old index + 1,
-        // subtract one from its offset.
-        if start_node == old_parent && (start_offset > old_index + 1) {
-            start_offset -= 1;
+        // Step 3. If a boundary point's node is new parent and its offset is greater than new
+        // index, add one to its offset.
+        if container == new_parent && offset > new_index {
+            offset += 1;
         }
-        if end_node == old_parent && (end_offset > old_index + 1) {
-            end_offset -= 1;
-        }
-    }
 
-    active_range.set_start(&start_node, start_offset);
-    active_range.set_end(&end_node, end_offset);
+        if let Some(old_parent) = old_parent.as_ref() {
+            // Step 4. If a boundary point's node is old parent and its offset is old
+            // index or old index + 1, set its node to new parent and add new index −
+            // old index to its offset.
+            if container == *old_parent && (offset == old_index || offset == old_index + 1) {
+                container = new_parent.clone();
+                offset += new_index;
+                offset -= old_index;
+            }
+
+            // Step 5. If a boundary point's node is old parent and its offset is
+            // greater than old index + 1, subtract one from its offset.
+            if container == *old_parent && (offset > old_index + 1) {
+                offset -= 1;
+            }
+        }
+
+        (container, offset)
+    };
+
+    let (new_start_container, new_start_offset) =
+        adjust_boundary_point(start_container, start_offset, should_adjust_start);
+    let (new_end_container, new_end_offset) =
+        adjust_boundary_point(end_container, end_offset, should_adjust_end);
+
+    let _ = active_range.SetStart(cx.no_gc(), &new_start_container, new_start_offset);
+    let _ = active_range.SetEnd(cx.no_gc(), &new_end_container, new_end_offset);
 }
 
 /// <https://w3c.github.io/editing/docs/execCommand/#allowed-child>
@@ -197,8 +244,8 @@ pub(crate) fn is_allowed_child(child: NodeOrString, parent: NodeOrString) -> boo
     // Step 1. If parent is "colgroup", "table", "tbody", "tfoot", "thead", "tr",
     // or an HTML element with local name equal to one of those,
     // and child is a Text node whose data does not consist solely of space characters, return false.
-    if matches!(
-        parent.name(),
+    if node_or_string_matches_name!(
+        parent,
         "colgroup" | "table" | "tbody" | "tfoot" | "thead" | "tr"
     ) && child.as_node().is_some_and(|node| {
         // Note: cannot use `.and_then` here, since `downcast` would outlive its reference
@@ -209,19 +256,19 @@ pub(crate) fn is_allowed_child(child: NodeOrString, parent: NodeOrString) -> boo
     }
     // Step 2. If parent is "script", "style", "plaintext", or "xmp",
     // or an HTML element with local name equal to one of those, and child is not a Text node, return false.
-    if matches!(parent.name(), "script" | "style" | "plaintext" | "xmp") &&
+    if node_or_string_matches_name!(parent, "script" | "style" | "plaintext" | "xmp") &&
         child.as_node().is_none_or(|node| !node.is::<Text>())
     {
         return false;
     }
     // Step 3. If child is a document, DocumentFragment, or DocumentType, return false.
-    if let NodeOrString::Node(ref node) = child {
-        if matches!(
+    if let NodeOrString::Node(ref node) = child &&
+        matches!(
             node.type_id(),
             NodeTypeId::Document(_) | NodeTypeId::DocumentFragment(_) | NodeTypeId::DocumentType
-        ) {
-            return false;
-        }
+        )
+    {
+        return false;
     }
     // Step 4. If child is an HTML element, set child to the local name of child.
     let child_name = match child {
@@ -365,7 +412,7 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
     };
     let context_object = original_parent.owner_document();
     // Step 2. If original parent is not editable or its parent is null, do nothing and abort these steps.
-    if !original_parent.is_editable() {
+    if !original_parent.is_editable(cx) {
         return;
     }
     let Some(parent_of_original_parent) = original_parent.GetParentNode() else {
@@ -385,14 +432,16 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
         .children()
         .next()
         .is_some_and(|first_child| node_list.contains(&first_child.deref()));
-    let follows_line_break = first_child_is_in_node_list && original_parent.follows_a_line_break();
+    let follows_line_break =
+        first_child_is_in_node_list && original_parent.follows_a_line_break(cx);
     // Step 5. If the last child of original parent is in node list, and original parent precedes a line break,
     // set precedes line break to true. Otherwise, set precedes line break to false.
     let last_child_is_in_node_list = original_parent
         .children()
         .last()
         .is_some_and(|last_child| node_list.contains(&last_child.deref()));
-    let precedes_line_break = last_child_is_in_node_list && original_parent.precedes_a_line_break();
+    let precedes_line_break =
+        last_child_is_in_node_list && original_parent.precedes_a_line_break(cx);
     // Step 6. If the first child of original parent is not in node list, but its last child is:
     if !first_child_is_in_node_list && last_child_is_in_node_list {
         // Step 6.1. For each node in node list, in reverse order,
@@ -405,19 +454,18 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
         }
         // Step 6.2. If precedes line break is true, and the last member of node list does not precede a line break,
         // call createElement("br") on the context object and insert the result immediately after the last member of node list.
-        if precedes_line_break {
-            if let Some(last) = node_list.last() {
-                if !last.precedes_a_line_break() {
-                    let br = context_object.create_element(cx, "br");
-                    if last
-                        .GetParentNode()
-                        .expect("Must always have a parent")
-                        .InsertBefore(cx, br.upcast(), last.GetNextSibling().as_deref())
-                        .is_err()
-                    {
-                        unreachable!("Must always be able to append");
-                    }
-                }
+        if precedes_line_break &&
+            let Some(last) = node_list.last() &&
+            !last.precedes_a_line_break(cx)
+        {
+            let br = context_object.create_element(cx, "br");
+            if last
+                .GetParentNode()
+                .expect("Must always have a parent")
+                .InsertBefore(cx, br.upcast(), last.GetNextSibling().as_deref())
+                .is_err()
+            {
+                unreachable!("Must always be able to append");
             }
         }
         // Step 6.3. Remove extraneous line breaks at the end of original parent.
@@ -426,14 +474,14 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
         return;
     }
     // Step 7. If the first child of original parent is not in node list:
-    if first_child_is_in_node_list {
+    if !first_child_is_in_node_list {
         // Step 7.1. Let cloned parent be the result of calling cloneNode(false) on original parent.
         let Ok(cloned_parent) = original_parent.CloneNode(cx, false) else {
             unreachable!("Must always be able to clone node");
         };
         // Step 7.2. If original parent has an id attribute, unset it.
         if let Some(element) = original_parent.downcast::<Element>() {
-            element.remove_attribute_by_name(&local_name!("id"), CanGc::from_cx(cx));
+            element.remove_attribute_by_name(cx, &local_name!("id"));
         }
         // Step 7.3. Insert cloned parent into the parent of original parent immediately before original parent.
         if parent_of_original_parent
@@ -448,14 +496,13 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
             if node_list
                 .first()
                 .and_then(|first| first.GetPreviousSibling())
-                .is_some()
+                .is_some() &&
+                let Some(first_of_original) = original_parent.children().next()
             {
-                if let Some(first_of_original) = original_parent.children().next() {
-                    move_preserving_ranges(cx, &first_of_original, |cx| {
-                        cloned_parent.AppendChild(cx, &first_of_original)
-                    });
-                    continue;
-                }
+                move_preserving_ranges(cx, &first_of_original, |cx| {
+                    cloned_parent.AppendChild(cx, &first_of_original)
+                });
+                continue;
             }
             break;
         }
@@ -468,19 +515,18 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
     }
     // Step 9. If follows line break is true, and the first member of node list does not follow a line break,
     // call createElement("br") on the context object and insert the result immediately before the first member of node list.
-    if follows_line_break {
-        if let Some(first) = node_list.first() {
-            if !first.follows_a_line_break() {
-                let br = context_object.create_element(cx, "br");
-                if first
-                    .GetParentNode()
-                    .expect("Must always have a parent")
-                    .InsertBefore(cx, br.upcast(), Some(first))
-                    .is_err()
-                {
-                    unreachable!("Must always be able to insert");
-                }
-            }
+    if follows_line_break &&
+        let Some(first) = node_list.first() &&
+        !first.follows_a_line_break(cx)
+    {
+        let br = context_object.create_element(cx, "br");
+        if first
+            .GetParentNode()
+            .expect("Must always have a parent")
+            .InsertBefore(cx, br.upcast(), Some(first))
+            .is_err()
+        {
+            unreachable!("Must always be able to insert");
         }
     }
     // Step 10. If the last member of node list is an inline node other than a br,
@@ -488,15 +534,13 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
     // remove the first child of original parent from original parent.
     if node_list
         .last()
-        .is_some_and(|last| last.is_inline_node() && !last.is::<HTMLBRElement>()) &&
-        !original_parent.is_inline_node()
+        .is_some_and(|last| last.is_inline_node(cx) && !last.is::<HTMLBRElement>()) &&
+        !original_parent.is_inline_node(cx) &&
+        let Some(first_of_original) = original_parent.children().next() &&
+        first_of_original.is::<HTMLBRElement>()
     {
-        if let Some(first_of_original) = original_parent.children().next() {
-            if first_of_original.is::<HTMLBRElement>() {
-                assert!(first_of_original.has_parent());
-                first_of_original.remove_self(cx);
-            }
-        }
+        assert!(first_of_original.has_parent());
+        first_of_original.remove_self(cx);
     }
     // Step 11. If original parent has no children:
     if original_parent.children_count() == 0 {
@@ -505,19 +549,18 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
         original_parent.remove_self(cx);
         // Step 11.2. If precedes line break is true, and the last member of node list does not precede a line break,
         // call createElement("br") on the context object and insert the result immediately after the last member of node list.
-        if precedes_line_break {
-            if let Some(last) = node_list.last() {
-                if !last.precedes_a_line_break() {
-                    let br = context_object.create_element(cx, "br");
-                    if last
-                        .GetParentNode()
-                        .expect("Must always have a parent")
-                        .InsertBefore(cx, br.upcast(), last.GetNextSibling().as_deref())
-                        .is_err()
-                    {
-                        unreachable!("Must always be able to insert");
-                    }
-                }
+        if precedes_line_break &&
+            let Some(last) = node_list.last() &&
+            !last.precedes_a_line_break(cx)
+        {
+            let br = context_object.create_element(cx, "br");
+            if last
+                .GetParentNode()
+                .expect("Must always have a parent")
+                .InsertBefore(cx, br.upcast(), last.GetNextSibling().as_deref())
+                .is_err()
+            {
+                unreachable!("Must always be able to insert");
             }
         }
     } else {
@@ -526,61 +569,59 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
     }
     // Step 13. If node list's last member's nextSibling is null, but its parent is not null,
     // remove extraneous line breaks at the end of node list's last member's parent.
-    if let Some(last) = node_list.last() {
-        if last.GetNextSibling().is_none() {
-            if let Some(parent_of_last) = last.GetParentNode() {
-                parent_of_last.remove_extraneous_line_breaks_at_the_end_of(cx);
-            }
-        }
+    if let Some(last) = node_list.last() &&
+        last.GetNextSibling().is_none() &&
+        let Some(parent_of_last) = last.GetParentNode()
+    {
+        parent_of_last.remove_extraneous_line_breaks_at_the_end_of(cx);
     }
 }
 
 /// <https://w3c.github.io/editing/docs/execCommand/#wrap>
-fn wrap_node_list<SiblingCriteria, NewParentInstructions>(
+pub(crate) fn wrap_node_list<SiblingCriteria, NewParentInstructions>(
     cx: &mut JSContext,
-    node_list: Vec<DomRoot<Node>>,
-    sibling_criteria: SiblingCriteria,
+    mut node_list: VecDeque<DomRoot<Node>>,
+    mut sibling_criteria: SiblingCriteria,
     new_parent_instructions: NewParentInstructions,
 ) -> Option<DomRoot<Node>>
 where
-    SiblingCriteria: Fn(&Node) -> bool,
-    NewParentInstructions: Fn() -> Option<DomRoot<Node>>,
+    SiblingCriteria: FnMut(&mut JSContext, &Node) -> bool,
+    NewParentInstructions: Fn(&mut JSContext) -> Option<DomRoot<Node>>,
 {
     // Step 1. If every member of node list is invisible,
     // and none is a br, return null and abort these steps.
     if node_list
         .iter()
-        .all(|node| node.is_invisible() && !node.is::<HTMLBRElement>())
+        .all(|node| node.is_invisible(cx) && !node.is::<HTMLBRElement>())
     {
         return None;
     }
+
     // Step 2. If node list's first member's parent is null, return null and abort these steps.
-    node_list.first().and_then(|first| first.GetParentNode())?;
+    node_list.front().and_then(|first| first.GetParentNode())?;
     // Step 3. If node list's last member is an inline node that's not a br,
     // and node list's last member's nextSibling is a br, append that br to node list.
-    let mut node_list = node_list;
-    if let Some(last) = node_list.last() {
-        if last.is_inline_node() && !last.is::<HTMLBRElement>() {
-            if let Some(next_of_last) = last.GetNextSibling() {
-                if next_of_last.is::<HTMLBRElement>() {
-                    node_list.push(next_of_last);
-                }
-            }
-        }
+    if let Some(last) = node_list.back() &&
+        last.is_inline_node(cx) &&
+        !last.is::<HTMLBRElement>() &&
+        let Some(next_of_last) = last.GetNextSibling() &&
+        next_of_last.is::<HTMLBRElement>()
+    {
+        node_list.push_back(next_of_last);
     }
     // Step 4. While node list's first member's previousSibling is invisible, prepend it to node list.
-    while let Some(previous_of_first) = node_list.first().and_then(|last| last.GetPreviousSibling())
+    while let Some(previous_of_first) = node_list.front().and_then(|last| last.GetPreviousSibling())
     {
-        if previous_of_first.is_invisible() {
-            node_list.insert(0, previous_of_first);
+        if previous_of_first.is_invisible(cx) {
+            node_list.push_front(previous_of_first);
             continue;
         }
         break;
     }
     // Step 5. While node list's last member's nextSibling is invisible, append it to node list.
-    while let Some(next_of_last) = node_list.last().and_then(|last| last.GetNextSibling()) {
-        if next_of_last.is_invisible() {
-            node_list.push(next_of_last);
+    while let Some(next_of_last) = node_list.back().and_then(|last| last.GetNextSibling()) {
+        if next_of_last.is_invisible(cx) {
+            node_list.push_back(next_of_last);
             continue;
         }
         break;
@@ -589,26 +630,28 @@ where
     // and running sibling criteria on it returns true,
     // let new parent be the previousSibling of the first member of node list.
     let new_parent = node_list
-        .first()
+        .front()
         .and_then(|first| first.GetPreviousSibling())
         .filter(|previous_of_first| {
-            previous_of_first.is_editable() && sibling_criteria(previous_of_first)
+            previous_of_first.is_editable(cx) && sibling_criteria(cx, previous_of_first)
         });
     // Step 7. Otherwise, if the nextSibling of the last member of node list is editable
     // and running sibling criteria on it returns true,
     // let new parent be the nextSibling of the last member of node list.
     let new_parent = new_parent.or_else(|| {
         node_list
-            .last()
+            .back()
             .and_then(|last| last.GetNextSibling())
-            .filter(|next_of_last| next_of_last.is_editable() && sibling_criteria(next_of_last))
+            .filter(|next_of_last| {
+                next_of_last.is_editable(cx) && sibling_criteria(cx, next_of_last)
+            })
     });
     // Step 8. Otherwise, run new parent instructions, and let new parent be the result.
     // Step 9. If new parent is null, abort these steps and return null.
-    let new_parent = new_parent.or_else(new_parent_instructions)?;
+    let new_parent = new_parent.or_else(|| new_parent_instructions(cx))?;
     // Step 11. Let original parent be the parent of the first member of node list.
     let first_in_node_list = node_list
-        .first()
+        .front()
         .expect("Must always have at least one node");
     let original_parent = first_in_node_list
         .GetParentNode()
@@ -628,43 +671,43 @@ where
         // add one to that boundary point's offset.
         if let Some(range) = first_in_node_list
             .owner_document()
-            .GetSelection(CanGc::from_cx(cx))
-            .and_then(|selection| selection.active_range())
+            .GetSelection(cx)
+            .and_then(|selection| selection.active_range(cx))
         {
             let parent_of_new_parent = new_parent.GetParentNode().expect("Must have a parent");
             let start_container = range.start_container();
             let start_offset = range.start_offset();
 
             if start_container == parent_of_new_parent && start_offset == new_parent.index() {
-                range.set_start(&start_container, start_offset + 1);
+                let _ = range.SetStart(cx.no_gc(), &start_container, start_offset + 1);
             }
 
             let end_container = range.end_container();
             let end_offset = range.end_offset();
 
             if end_container == parent_of_new_parent && end_offset == new_parent.index() {
-                range.set_end(&end_container, end_offset + 1);
+                let _ = range.SetEnd(cx.no_gc(), &end_container, end_offset + 1);
             }
         }
     }
     // Step 12. If new parent is before the first member of node list in tree order:
-    if new_parent.is_before(first_in_node_list) {
+    if new_parent.is_before(cx.no_gc(), first_in_node_list) {
         // Step 12.1. If new parent is not an inline node, but the last visible child of new parent
         // and the first visible member of node list are both inline nodes,
         // and the last child of new parent is not a br,
         // call createElement("br") on the ownerDocument of new parent
         // and append the result as the last child of new parent.
-        if !new_parent.is_inline_node() &&
+        if !new_parent.is_inline_node(cx) &&
             new_parent
                 .rev_children()
-                .find(|child| child.is_visible())
-                .is_some_and(|child| child.is_inline_node()) &&
+                .find(|child| child.is_visible(cx))
+                .is_some_and(|child| child.is_inline_node(cx)) &&
             node_list
                 .iter()
-                .find(|node| node.is_visible())
-                .is_some_and(|node| node.is_inline_node()) &&
+                .find(|node| node.is_visible(cx))
+                .is_some_and(|node| node.is_inline_node(cx)) &&
             new_parent
-                .children()
+                .children_unrooted(cx.no_gc())
                 .last()
                 .is_none_or(|last_child| !last_child.is::<HTMLBRElement>())
         {
@@ -684,18 +727,18 @@ where
         // and the last member of node list is not a br,
         // call createElement("br") on the ownerDocument of new parent
         // and insert the result as the first child of new parent.
-        if !new_parent.is_inline_node() &&
+        if !new_parent.is_inline_node(cx) &&
             new_parent
                 .children()
-                .find(|child| child.is_visible())
-                .is_some_and(|child| child.is_inline_node()) &&
+                .find(|child| child.is_visible(cx))
+                .is_some_and(|child| child.is_inline_node(cx)) &&
             node_list
                 .iter()
                 .rev()
-                .find(|node| node.is_visible())
-                .is_some_and(|node| node.is_inline_node()) &&
+                .find(|node| node.is_visible(cx))
+                .is_some_and(|node| node.is_inline_node(cx)) &&
             node_list
-                .last()
+                .back()
                 .is_none_or(|last_child| !last_child.is::<HTMLBRElement>())
         {
             let new_br_element = new_parent.owner_document().create_element(cx, "br");
@@ -721,40 +764,44 @@ where
         }
     }
     // Step 14. If original parent is editable and has no children, remove it from its parent.
-    if original_parent.is_editable() && original_parent.children_count() == 0 {
+    if original_parent.is_editable(cx) && original_parent.children_count() == 0 {
         original_parent.remove_self(cx);
     }
     // Step 15. If new parent's nextSibling is editable and running sibling criteria on it returns true:
-    if let Some(next_of_new_parent) = new_parent.GetNextSibling() {
-        if next_of_new_parent.is_editable() && sibling_criteria(&next_of_new_parent) {
-            // Step 15.1. If new parent is not an inline node,
-            // but new parent's last child and new parent's nextSibling's first child are both inline nodes,
-            // and new parent's last child is not a br, call createElement("br") on the ownerDocument
-            // of new parent and append the result as the last child of new parent.
-            if !new_parent.is_inline_node() {
-                if let Some(last_child_of_new_parent) = new_parent.children().last() {
-                    if last_child_of_new_parent.is_inline_node() &&
-                        !last_child_of_new_parent.is::<HTMLBRElement>() &&
-                        next_of_new_parent
-                            .children()
-                            .next()
-                            .is_some_and(|first| first.is_inline_node())
-                    {
-                        let new_br_element = new_parent.owner_document().create_element(cx, "br");
-                        if new_parent.AppendChild(cx, new_br_element.upcast()).is_err() {
-                            unreachable!("Must always be able to append");
-                        }
-                    }
+    if let Some(next_of_new_parent) = new_parent.GetNextSibling() &&
+        next_of_new_parent.is_editable(cx) &&
+        sibling_criteria(cx, &next_of_new_parent)
+    {
+        // Step 15.1. If new parent is not an inline node,
+        // but new parent's last child and new parent's nextSibling's first child are both inline nodes,
+        // and new parent's last child is not a br, call createElement("br") on the ownerDocument
+        // of new parent and append the result as the last child of new parent.
+        if !new_parent.is_inline_node(cx) {
+            let child = new_parent
+                .children_unrooted(cx.no_gc())
+                .last()
+                .map(|node| node.as_rooted());
+            if let Some(last_child_of_new_parent) = child &&
+                last_child_of_new_parent.is_inline_node(cx) &&
+                !last_child_of_new_parent.is::<HTMLBRElement>() &&
+                next_of_new_parent
+                    .children()
+                    .next()
+                    .is_some_and(|first| first.is_inline_node(cx))
+            {
+                let new_br_element = new_parent.owner_document().create_element(cx, "br");
+                if new_parent.AppendChild(cx, new_br_element.upcast()).is_err() {
+                    unreachable!("Must always be able to append");
                 }
             }
-            // Step 15.2. While new parent's nextSibling has children,
-            // append its first child as the last child of new parent, preserving ranges.
-            for child in next_of_new_parent.children() {
-                move_preserving_ranges(cx, &child, |cx| new_parent.AppendChild(cx, &child));
-            }
-            // Step 15.3. Remove new parent's nextSibling from its parent.
-            next_of_new_parent.remove_self(cx);
         }
+        // Step 15.2. While new parent's nextSibling has children,
+        // append its first child as the last child of new parent, preserving ranges.
+        for child in next_of_new_parent.children() {
+            move_preserving_ranges(cx, &child, |cx| new_parent.AppendChild(cx, &child));
+        }
+        // Step 15.3. Remove new parent's nextSibling from its parent.
+        next_of_new_parent.remove_self(cx);
     }
     // Step 16. Remove extraneous line breaks from new parent.
     new_parent.remove_extraneous_line_breaks_from(cx);
@@ -770,6 +817,7 @@ pub(crate) struct RecordedValueAndCommandOfNode {
 
 /// <https://w3c.github.io/editing/docs/execCommand/#record-the-values>
 pub(crate) fn record_the_values(
+    cx: &mut JSContext,
     node_list: Vec<DomRoot<Node>>,
 ) -> Vec<RecordedValueAndCommandOfNode> {
     // Step 1. Let values be a list of (node, command, specified command value) triples, initially empty.
@@ -799,7 +847,10 @@ pub(crate) fn record_the_values(
                 };
             // Step 2.3. While ancestor is an Element and its specified command value for command is null, set it to its parent.
             while let Some(ref ancestor_element) = ancestor {
-                if ancestor_element.specified_command_value(&command).is_none() {
+                if ancestor_element
+                    .specified_command_value(cx, &command)
+                    .is_none()
+                {
                     ancestor = ancestor_element.upcast::<Node>().GetParentElement();
                     continue;
                 }
@@ -809,7 +860,7 @@ pub(crate) fn record_the_values(
             // add (node, command, ancestor's specified command value for command) to values.
             // Otherwise add (node, command, null) to values.
             let specified_command_value =
-                ancestor.and_then(|ancestor| ancestor.specified_command_value(&command));
+                ancestor.and_then(|ancestor| ancestor.specified_command_value(cx, &command));
             values.push(RecordedValueAndCommandOfNode {
                 node: node.clone(),
                 command,
@@ -839,7 +890,10 @@ pub(crate) fn restore_the_values(cx: &mut JSContext, values: Vec<RecordedValueAn
         };
         // Step 1.3. While ancestor is an Element and its specified command value for command is null, set it to its parent.
         while let Some(ref ancestor_element) = ancestor {
-            if ancestor_element.specified_command_value(&command).is_none() {
+            if ancestor_element
+                .specified_command_value(cx, &command)
+                .is_none()
+            {
                 ancestor = ancestor_element.upcast::<Node>().GetParentElement();
                 continue;
             }
@@ -854,7 +908,7 @@ pub(crate) fn restore_the_values(cx: &mut JSContext, values: Vec<RecordedValueAn
             // or if ancestor is not an Element and value is not null, force the value of command to value on node.
             if match (ancestor, specified_command_value.as_ref()) {
                 (Some(ancestor), value) => !command.are_equivalent_values(
-                    ancestor.specified_command_value(&command).as_ref(),
+                    ancestor.specified_command_value(cx, &command).as_ref(),
                     value,
                 ),
                 (None, Some(_)) => true,
@@ -868,7 +922,7 @@ pub(crate) fn restore_the_values(cx: &mut JSContext, values: Vec<RecordedValueAn
 
 impl HTMLBRElement {
     /// <https://w3c.github.io/editing/docs/execCommand/#extraneous-line-break>
-    fn is_extraneous_line_break(&self) -> bool {
+    fn is_extraneous_line_break(&self, cx: &mut JSContext) -> bool {
         let node = self.upcast::<Node>();
         // > An extraneous line break is a br that has no visual effect, in that removing it from the DOM would not change layout,
         // except that a br that is the sole child of an li is not extraneous.
@@ -880,7 +934,7 @@ impl HTMLBRElement {
             return false;
         }
         // TODO: Figure out what this actually makes it have no visual effect
-        !node.is_block_node()
+        !node.is_block_node(cx)
     }
 }
 
@@ -905,7 +959,7 @@ impl Node {
         // Step 3. If the effective command value of command is loosely equivalent to new value on node,
         // abort this algorithm.
         if command.are_loosely_equivalent_values(
-            self.effective_command_value(command).as_ref(),
+            self.effective_command_value(cx, command).as_ref(),
             new_value.as_ref(),
         ) {
             return;
@@ -917,9 +971,9 @@ impl Node {
         // append current ancestor to ancestor list, then set current ancestor to its parent.
         while let Some(ancestor) = current_ancestor {
             let ancestor_node = ancestor.upcast::<Node>();
-            if ancestor_node.is_editable() &&
+            if ancestor_node.is_editable(cx) &&
                 !command.are_loosely_equivalent_values(
-                    ancestor_node.effective_command_value(command).as_ref(),
+                    ancestor_node.effective_command_value(cx, command).as_ref(),
                     new_value.as_ref(),
                 )
             {
@@ -934,7 +988,7 @@ impl Node {
             return;
         };
         // Step 8. Let propagated value be the specified command value of command on the last member of ancestor list.
-        let mut propagated_value = last_ancestor.specified_command_value(command);
+        let mut propagated_value = last_ancestor.specified_command_value(cx, command);
         // Step 9. If propagated value is null and is not equal to new value, abort this algorithm.
         if propagated_value.is_none() && new_value.is_some() {
             return;
@@ -948,7 +1002,7 @@ impl Node {
                 .is_some_and(|last_ancestor_parent| {
                     command.are_loosely_equivalent_values(
                         last_ancestor_parent
-                            .effective_command_value(command)
+                            .effective_command_value(cx, command)
                             .as_ref(),
                         new_value.as_ref(),
                     )
@@ -966,7 +1020,7 @@ impl Node {
             // Both of these steps done by iterating and reversing the iterator
 
             // Step 11.3. If the specified command value of current ancestor for command is not null, set propagated value to that value.
-            let command_value = current_ancestor.specified_command_value(command);
+            let command_value = current_ancestor.specified_command_value(cx, command);
             let has_command_value = command_value.is_some();
             propagated_value = command_value.or(propagated_value);
             // Step 11.4. Let children be the children of current ancestor.
@@ -974,10 +1028,10 @@ impl Node {
                 .children()
                 .collect::<Vec<DomRoot<Node>>>();
             // Step 11.5. If the specified command value of current ancestor for command is not null, clear the value of current ancestor.
-            if has_command_value {
-                if let Some(html_element) = current_ancestor.downcast::<HTMLElement>() {
-                    html_element.clear_the_value(cx, command);
-                }
+            if has_command_value &&
+                let Some(html_element) = current_ancestor.downcast::<HTMLElement>()
+            {
+                html_element.clear_the_value(cx, command);
             }
             // Step 11.6. For every child in children:
             for child in children {
@@ -988,7 +1042,7 @@ impl Node {
                 // Step 11.6.2. If child is an Element whose specified command value for command is neither null
                 // nor equivalent to propagated value, continue with the next child.
                 if let Some(child_element) = child.downcast::<Element>() {
-                    let specified_value = child_element.specified_command_value(command);
+                    let specified_value = child_element.specified_command_value(cx, command);
                     if specified_value.is_some() &&
                         !command.are_equivalent_values(
                             specified_value.as_ref(),
@@ -1029,23 +1083,24 @@ impl Node {
         // and candidate is not a simple modifiable element or candidate's specified command value
         // for command is not equivalent to new value, set candidate to its child.
         loop {
-            if let Some(candidate_element) = candidate.downcast::<Element>() {
-                if candidate_element.is_modifiable_element() &&
-                    candidate.children_count() == 1 &&
-                    (!candidate_element.is_simple_modifiable_element() ||
-                        !command.are_equivalent_values(
-                            candidate_element.specified_command_value(command).as_ref(),
-                            Some(new_value),
-                        ))
-                {
-                    let child = candidate.children().next().expect("Has one child");
+            if let Some(candidate_element) = candidate.downcast::<Element>() &&
+                candidate_element.is_modifiable_element() &&
+                candidate.children_count() == 1 &&
+                (!candidate_element.is_simple_modifiable_element() ||
+                    !command.are_equivalent_values(
+                        candidate_element
+                            .specified_command_value(cx, command)
+                            .as_ref(),
+                        Some(new_value),
+                    ))
+            {
+                let child = candidate.children().next().expect("Has one child");
 
-                    if let Some(child_element) = child.downcast::<Element>() {
-                        if child_element.is_modifiable_element() {
-                            candidate = child;
-                            continue;
-                        }
-                    }
+                if let Some(child_element) = child.downcast::<Element>() &&
+                    child_element.is_modifiable_element()
+                {
+                    candidate = child;
+                    continue;
                 }
             }
             break;
@@ -1055,21 +1110,20 @@ impl Node {
         // or its effective command value is not loosely equivalent to new value, abort these steps.
         if *candidate == *self ||
             !command.are_loosely_equivalent_values(
-                candidate.effective_command_value(command).as_ref(),
+                candidate.effective_command_value(cx, command).as_ref(),
                 Some(new_value),
             )
         {
             return;
         }
-        if let Some(candidate) = candidate.downcast::<Element>() {
-            if !candidate.is_simple_modifiable_element() ||
+        if let Some(candidate) = candidate.downcast::<Element>() &&
+            (!candidate.is_simple_modifiable_element() ||
                 !command.are_equivalent_values(
-                    candidate.specified_command_value(command).as_ref(),
+                    candidate.specified_command_value(cx, command).as_ref(),
                     Some(new_value),
-                )
-            {
-                return;
-            }
+                ))
+        {
+            return;
         }
         // Step 4. While candidate has children,
         // insert the first child of candidate into candidate's parent immediately before candidate, preserving ranges.
@@ -1114,7 +1168,7 @@ impl Node {
         };
         // Step 4. If node is an allowed child of "span":
         if is_allowed_child(
-            NodeOrString::Node(DomRoot::from_ref(self)),
+            NodeOrString::from_node(self, cx.no_gc()),
             NodeOrString::String("span".to_owned()),
         ) {
             // Step 4.1. Reorder modifiable descendants of node's previousSibling.
@@ -1132,39 +1186,41 @@ impl Node {
             // and with new parent instructions returning null.
             wrap_node_list(
                 cx,
-                vec![DomRoot::from_ref(self)],
-                |sibling| {
+                VecDeque::from([DomRoot::from_ref(self)]),
+                |cx, sibling| {
                     sibling
                         .downcast::<Element>()
                         .is_some_and(|sibling_element| {
                             sibling_element.is_simple_modifiable_element() &&
                                 command.are_equivalent_values(
-                                    sibling_element.specified_command_value(command).as_ref(),
+                                    sibling_element
+                                        .specified_command_value(cx, command)
+                                        .as_ref(),
                                     Some(new_value),
                                 ) &&
                                 command.are_loosely_equivalent_values(
-                                    sibling.effective_command_value(command).as_ref(),
+                                    sibling.effective_command_value(cx, command).as_ref(),
                                     Some(new_value),
                                 )
                         })
                 },
-                || None,
+                |_| None,
             );
         }
         // Step 5. If node is invisible, abort this algorithm.
-        if self.is_invisible() {
+        if self.is_invisible(cx) {
             return;
         }
         // Step 6. If the effective command value of command is loosely equivalent to new value on node, abort this algorithm.
         if command.are_loosely_equivalent_values(
-            self.effective_command_value(command).as_ref(),
+            self.effective_command_value(cx, command).as_ref(),
             Some(new_value),
         ) {
             return;
         }
         // Step 7. If node is not an allowed child of "span":
         if !is_allowed_child(
-            NodeOrString::Node(DomRoot::from_ref(self)),
+            NodeOrString::from_node(self, cx.no_gc()),
             NodeOrString::String("span".to_owned()),
         ) {
             // Step 7.1. Let children be all children of node, omitting any that are Elements whose
@@ -1173,7 +1229,7 @@ impl Node {
                 .children()
                 .filter(|child| {
                     !child.downcast::<Element>().is_some_and(|child_element| {
-                        let specified_value = child_element.specified_command_value(command);
+                        let specified_value = child_element.specified_command_value(cx, command);
                         specified_value.is_some() &&
                             !command
                                 .are_equivalent_values(specified_value.as_ref(), Some(new_value))
@@ -1190,7 +1246,7 @@ impl Node {
         }
         // Step 8. If the effective command value of command is loosely equivalent to new value on node, abort this algorithm.
         if command.are_loosely_equivalent_values(
-            self.effective_command_value(command).as_ref(),
+            self.effective_command_value(cx, command).as_ref(),
             Some(new_value),
         ) {
             return;
@@ -1214,8 +1270,10 @@ impl Node {
                 },
                 // Step 10.3. If command is "strikethrough" and new value is "line-through",
                 // let new parent be the result of calling createElement("s") on the ownerDocument of node.
+                //
+                // Despite what the spec says, all browsers generate a strike element instead
                 CommandName::Strikethrough => {
-                    new_parent = Some(document.create_element(cx, "s"));
+                    new_parent = Some(document.create_element(cx, "strike"));
                 },
                 // Step 10.4. If command is "underline" and new value is "underline",
                 // let new parent be the result of calling createElement("u") on the ownerDocument of node.
@@ -1225,7 +1283,20 @@ impl Node {
                 // Step 10.5. If command is "foreColor", and new value is fully opaque with
                 // red, green, and blue components in the range 0 to 255:
                 CommandName::ForeColor => {
-                    // TODO
+                    if let Ok(legacy_color) = parse_legacy_color(&new_value.str()) &&
+                        legacy_color.alpha() == Some(OPAQUE)
+                    {
+                        // Step 10.5.1. Let new parent be the result of calling createElement("font") on the ownerDocument of node.
+                        let new_font_element = document.create_element(cx, "font");
+                        // Step 10.5.2. Set the color attribute of new parent to the result of applying the rules for
+                        // serializing simple color values to new value (interpreted as a simple color).
+                        new_font_element.set_string_attribute(
+                            cx,
+                            &local_name!("color"),
+                            serialize_to_simple_color(legacy_color),
+                        );
+                        new_parent = Some(new_font_element);
+                    }
                 },
                 // Step 10.6. If command is "fontName",
                 // let new parent be the result of calling createElement("font") on the ownerDocument of node,
@@ -1233,9 +1304,9 @@ impl Node {
                 CommandName::FontName => {
                     let new_font_element = document.create_element(cx, "font");
                     new_font_element.set_string_attribute(
+                        cx,
                         &local_name!("face"),
                         new_value.clone(),
-                        CanGc::from_cx(cx),
                     );
                     new_parent = Some(new_font_element);
                 },
@@ -1245,34 +1316,53 @@ impl Node {
 
         match command {
             // Step 11. If command is "createLink" or "unlink":
-            // TODO
+            CommandName::CreateLink | CommandName::Unlink => {
+                // Step 11.1. Let new parent be the result of calling createElement("a") on the ownerDocument of node.
+                let new_element = document.create_element(cx, "a");
+                // Step 11.2. Set the href attribute of new parent to new value.
+                new_element
+                    .downcast::<HTMLAnchorElement>()
+                    .expect("Must always create an anchor")
+                    .SetHref(cx, new_value.to_string().into());
+                // Step 11.3. Let ancestor be node's parent.
+                let mut ancestor = self.GetParentNode();
+                // Step 11.4. While ancestor is not null:
+                while let Some(current_ancestor) = ancestor {
+                    // Step 11.4.1. If ancestor is an a, set the tag name of ancestor to "span", and let ancestor be the result.
+                    let current_ancestor = if current_ancestor.is::<HTMLAnchorElement>() {
+                        current_ancestor
+                            .downcast::<Element>()
+                            .expect("Must always be an element")
+                            .set_the_tag_name(cx, "span")
+                    } else {
+                        current_ancestor
+                    };
+                    // Step 11.4.2. Set ancestor to its parent.
+                    ancestor = current_ancestor.GetParentNode();
+                }
+                new_parent = Some(new_element);
+            },
             // Step 12. If command is "fontSize"; and new value is one of
             // "x-small", "small", "medium", "large", "x-large", "xx-large", or "xxx-large";
             // and either the CSS styling flag is false, or new value is "xxx-large":
             // let new parent be the result of calling createElement("font") on the ownerDocument of node,
             // then set the size attribute of new parent to the number from the following table based on new value:
-            CommandName::FontSize => {
-                if !css_styling_flag || new_value == "xxx-large" {
-                    let size = match &*new_value.str() {
-                        "x-small" => 1,
-                        "small" => 2,
-                        "medium" => 3,
-                        "large" => 4,
-                        "x-large" => 5,
-                        "xx-large" => 6,
-                        "xxx-large" => 7,
-                        _ => 0,
-                    };
+            CommandName::FontSize if !css_styling_flag || new_value == "xxx-large" => {
+                let size = match &*new_value.str() {
+                    "x-small" => 1,
+                    "small" => 2,
+                    "medium" => 3,
+                    "large" => 4,
+                    "x-large" => 5,
+                    "xx-large" => 6,
+                    "xxx-large" => 7,
+                    _ => 0,
+                };
 
-                    if size > 0 {
-                        let new_font_element = document.create_element(cx, "font");
-                        new_font_element.set_int_attribute(
-                            &local_name!("size"),
-                            size,
-                            CanGc::from_cx(cx),
-                        );
-                        new_parent = Some(new_font_element);
-                    }
+                if size > 0 {
+                    let new_font_element = document.create_element(cx, "font");
+                    new_font_element.set_attribute(cx, &local_name!("size"), size.into());
+                    new_parent = Some(new_font_element);
                 }
             },
             CommandName::Subscript | CommandName::Superscript => {
@@ -1309,14 +1399,14 @@ impl Node {
         if !command.are_loosely_equivalent_values(
             new_parent
                 .upcast::<Node>()
-                .effective_command_value(command)
+                .effective_command_value(cx, command)
                 .as_ref(),
             Some(new_value),
-        ) {
-            if let Some(css_property) = command.relevant_css_property() {
-                css_property.set_for_element(cx, new_parent_html_element, new_value.clone());
-            }
+        ) && let Some(css_property) = command.relevant_css_property()
+        {
+            css_property.set_for_element(cx, new_parent_html_element, new_value.clone());
         }
+        #[expect(clippy::collapsible_match, reason = "That would be unreadable.")]
         match command {
             // Step 18. If command is "strikethrough", and new value is "line-through",
             // and the effective command value of "strikethrough" for new parent is not "line-through",
@@ -1325,7 +1415,7 @@ impl Node {
                 if new_value == "line-through" &&
                     new_parent
                         .upcast::<Node>()
-                        .effective_command_value(&CommandName::Strikethrough)
+                        .effective_command_value(cx, &CommandName::Strikethrough)
                         .is_none_or(|value| value != "line-through")
                 {
                     CssPropertyName::TextDecoration.set_for_element(
@@ -1342,7 +1432,7 @@ impl Node {
                 if new_value == "underline" &&
                     new_parent
                         .upcast::<Node>()
-                        .effective_command_value(&CommandName::Underline)
+                        .effective_command_value(cx, &CommandName::Underline)
                         .is_none_or(|value| value != "underline")
                 {
                     CssPropertyName::TextDecoration.set_for_element(
@@ -1360,7 +1450,7 @@ impl Node {
         // Step 21. If node is an Element and the effective command value of command for node is not loosely equivalent to new value:
         if self.is::<Element>() &&
             !command.are_loosely_equivalent_values(
-                self.effective_command_value(command).as_ref(),
+                self.effective_command_value(cx, command).as_ref(),
                 Some(new_value),
             )
         {
@@ -1378,7 +1468,7 @@ impl Node {
                 .filter(|child| {
                     !child.downcast::<Element>().is_some_and(|child_element| {
                         let specified_command_value =
-                            child_element.specified_command_value(command);
+                            child_element.specified_command_value(cx, command);
                         specified_command_value.is_some() &&
                             !command.are_equivalent_values(
                                 specified_command_value.as_ref(),
@@ -1403,11 +1493,11 @@ impl Node {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#block-node>
-    pub(crate) fn is_block_node(&self) -> bool {
+    pub(crate) fn is_block_node(&self, cx: &mut JSContext) -> bool {
         // > A block node is either an Element whose "display" property does not have resolved value "inline" or "inline-block" or "inline-table" or "none",
         if self
             .downcast::<Element>()
-            .and_then(Element::resolved_display_value)
+            .and_then(|element| element.resolved_display_value(cx))
             .is_some_and(|display| {
                 display != DisplayOutside::Inline && display != DisplayOutside::None
             })
@@ -1422,18 +1512,18 @@ impl Node {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#inline-node>
-    pub(crate) fn is_inline_node(&self) -> bool {
+    pub(crate) fn is_inline_node(&self, cx: &mut JSContext) -> bool {
         // > An inline node is a node that is not a block node.
-        !self.is_block_node()
+        !self.is_block_node(cx)
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#block-node-of>
-    pub(crate) fn block_node_of(&self) -> Option<DomRoot<Node>> {
+    pub(crate) fn block_node_of(&self, cx: &mut JSContext) -> Option<DomRoot<Node>> {
         let mut node = DomRoot::from_ref(self);
 
         loop {
             // Step 1. While node is an inline node, set node to its parent.
-            if node.is_inline_node() {
+            if node.is_inline_node(cx) {
                 node = node.GetParentNode()?;
                 continue;
             }
@@ -1443,25 +1533,25 @@ impl Node {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#visible>
-    pub(crate) fn is_visible(&self) -> bool {
+    pub(crate) fn is_visible(&self, cx: &mut JSContext) -> bool {
         for parent in self.inclusive_ancestors(ShadowIncluding::No) {
             // > excluding any node with an inclusive ancestor Element whose "display" property has resolved value "none".
             if parent
                 .downcast::<Element>()
-                .and_then(Element::resolved_display_value)
+                .and_then(|element| element.resolved_display_value(cx))
                 .is_some_and(|display| display == DisplayOutside::None)
             {
                 return false;
             }
         }
         // > Something is visible if it is a node that either is a block node,
-        if self.is_block_node() {
+        if self.is_block_node(cx) {
             return true;
         }
         // > or a Text node that is not a collapsed whitespace node,
         if self
             .downcast::<Text>()
-            .is_some_and(|text| !text.is_collapsed_whitespace_node())
+            .is_some_and(|text| !text.is_collapsed_whitespace_node(cx))
         {
             return true;
         }
@@ -1471,12 +1561,12 @@ impl Node {
         }
         if self
             .downcast::<HTMLBRElement>()
-            .is_some_and(|br| !br.is_extraneous_line_break())
+            .is_some_and(|br| !br.is_extraneous_line_break(cx))
         {
             return true;
         }
         for child in self.children() {
-            if child.is_visible() {
+            if child.is_visible(cx) {
                 return true;
             }
         }
@@ -1484,33 +1574,53 @@ impl Node {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#invisible>
-    pub(crate) fn is_invisible(&self) -> bool {
+    pub(crate) fn is_invisible(&self, cx: &mut JSContext) -> bool {
         // > Something is invisible if it is a node that is not visible.
-        !self.is_visible()
+        !self.is_visible(cx)
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#formattable-node>
-    pub(crate) fn is_formattable(&self) -> bool {
+    pub(crate) fn is_formattable(&self, cx: &mut JSContext) -> bool {
         // > A formattable node is an editable visible node that is either a Text node, an img, or a br.
-        self.is_editable() &&
-            self.is_visible() &&
+        self.is_editable(cx) &&
+            self.is_visible(cx) &&
             (self.is::<Text>() || self.is::<HTMLImageElement>() || self.is::<HTMLBRElement>())
     }
 
+    /// <https://w3c.github.io/editing/docs/execCommand/#single-line-container>
+    pub(crate) fn is_single_line_container(&self) -> bool {
+        // > A single-line container is either a non-list single-line container,
+        // > or an HTML element with local name "li", "dt", or "dd".
+        let Some(element) = self.downcast::<Element>() else {
+            return false;
+        };
+        element.is_non_list_single_line_container() ||
+            matches!(
+                *element.local_name(),
+                local_name!("li") | local_name!("dt") | local_name!("dd")
+            )
+    }
+
     /// <https://w3c.github.io/editing/docs/execCommand/#block-start-point>
-    fn is_block_start_point(&self, offset: usize) -> bool {
+    pub(crate) fn is_block_start_point(&self, cx: &mut JSContext, offset: usize) -> bool {
         // > A boundary point (node, offset) is a block start point if either node's parent is null and offset is zero;
         if offset == 0 {
             return self.GetParentNode().is_none();
         }
         // > or node has a child with index offset − 1, and that child is either a visible block node or a visible br.
-        self.children().nth(offset - 1).is_some_and(|child| {
-            child.is_visible() && (child.is_block_node() || child.is::<HTMLBRElement>())
+        let child = {
+            let no_gc = cx.no_gc();
+            self.children_unrooted(no_gc)
+                .nth(offset - 1)
+                .map(|node| node.as_rooted())
+        };
+        child.is_some_and(|child| {
+            child.is_visible(cx) && (child.is_block_node(cx) || child.is::<HTMLBRElement>())
         })
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#block-end-point>
-    fn is_block_end_point(&self, offset: u32) -> bool {
+    pub(crate) fn is_block_end_point(&self, cx: &mut JSContext, offset: u32) -> bool {
         // > A boundary point (node, offset) is a block end point if either node's parent is null and offset is node's length;
         if self.GetParentNode().is_none() && offset == self.len() {
             return true;
@@ -1518,23 +1628,216 @@ impl Node {
         // > or node has a child with index offset, and that child is a visible block node.
         self.children()
             .nth(offset as usize)
-            .is_some_and(|child| child.is_visible() && child.is_block_node())
+            .is_some_and(|child| child.is_visible(cx) && child.is_block_node(cx))
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#block-boundary-point>
-    fn is_block_boundary_point(&self, offset: u32) -> bool {
+    pub(crate) fn is_block_boundary_point(&self, cx: &mut JSContext, offset: u32) -> bool {
         // > A boundary point is a block boundary point if it is either a block start point or a block end point.
-        self.is_block_start_point(offset as usize) || self.is_block_end_point(offset)
+        self.is_block_start_point(cx, offset as usize) || self.is_block_end_point(cx, offset)
+    }
+
+    pub(crate) fn is_no_allowed_child_in_same_editing_host(&self, no_gc: &NoGC) -> bool {
+        // > If node is not an allowed child of any of its ancestors in the same editing host
+        let Some(editing_host) = self.editing_host_of() else {
+            return false;
+        };
+        let self_unrooted = UnrootedDom::from_ref(self, no_gc);
+        self.ancestors_unrooted(no_gc)
+            .take_while(|ancestor| ancestor.editing_host_of().as_ref() == Some(&editing_host))
+            .all(|ancestor| {
+                !is_allowed_child(
+                    NodeOrString::Node(self_unrooted.clone()),
+                    NodeOrString::Node(ancestor),
+                )
+            })
+    }
+
+    /// <https://w3c.github.io/editing/docs/execCommand/#prohibited-paragraph-child>
+    pub(crate) fn is_prohibited_paragraph_child(&self) -> bool {
+        // > A prohibited paragraph child is an HTML element whose local name is a prohibited paragraph child name.
+        let Some(node_as_element) = self.downcast::<HTMLElement>() else {
+            return false;
+        };
+        PROHIBITED_PARAGRAPH_CHILD_NAMES.contains(&node_as_element.local_name())
+    }
+
+    /// <https://w3c.github.io/editing/docs/execCommand/#fix-disallowed-ancestors>
+    pub(crate) fn fix_disallowed_ancestors(&self, cx: &mut JSContext, context_object: &Document) {
+        // Step 1. If node is not editable, abort these steps.
+        if !self.is_editable(cx) {
+            return;
+        }
+        // Step 2. If node is not an allowed child of any of its ancestors in the same editing host:
+        if self.is_no_allowed_child_in_same_editing_host(cx.no_gc()) {
+            // Step 2.1. If node is a dd or dt, wrap the one-node list consisting of node,
+            // with sibling criteria returning true for any dl with no attributes and false otherwise,
+            // and new parent instructions returning
+            // the result of calling createElement("dl") on the context object.
+            // Then abort these steps.
+            if node_matches_local_name!(self, local_name!("dd") | local_name!("dt")) {
+                wrap_node_list(
+                    cx,
+                    VecDeque::from([DomRoot::from_ref(self)]),
+                    |_cx, sibling| {
+                        sibling
+                            .downcast::<Element>()
+                            .is_some_and(|sibling_element| {
+                                let attrs = sibling_element.attrs().borrow();
+                                sibling_element.local_name() == &local_name!("dl") &&
+                                    attrs.is_empty()
+                            })
+                    },
+                    |cx| Some(DomRoot::upcast(context_object.create_element(cx, "dl"))),
+                );
+                return;
+            }
+            // Step 2.2. If "p" is not an allowed child of the editing host of node,
+            // abort these steps.
+            if let Some(editing_host) = self.editing_host_of() &&
+                !is_allowed_child(
+                    NodeOrString::String("p".to_owned()),
+                    NodeOrString::from_node(&editing_host, cx.no_gc()),
+                )
+            {
+                return;
+            }
+            // Step 2.3. If node is not a prohibited paragraph child, abort these steps.
+            if !self.is_prohibited_paragraph_child() {
+                return;
+            }
+            // Step 2.4. Set the tag name of node to the default single-line container name,
+            // and let node be the result.
+            let node = self
+                .downcast::<Element>()
+                .expect("Must always be an element")
+                .set_the_tag_name(
+                    cx,
+                    context_object.default_single_line_container_name().str(),
+                );
+            // Step 2.5. Fix disallowed ancestors of node.
+            //
+            // NOTE: We should only do this if we actually changed node. If node didn't change
+            // (for example it was already the correct tag), then we would infinitely recurse
+            // here. Therefore, we should check if we changed the node and only then do it
+            // again.
+            if *node != *self {
+                node.fix_disallowed_ancestors(cx, context_object);
+            }
+            // Step 2.6. Let children be node's children.
+            let children = node.children().collect::<Vec<DomRoot<Node>>>();
+            // Step 2.7. For each child in children, if child is a prohibited paragraph child:
+            for child in children {
+                if child.is_prohibited_paragraph_child() {
+                    // Step 2.7.1. Record the values of the one-node list consisting of child,
+                    // and let values be the result.
+                    let values = record_the_values(cx, vec![child.clone()]);
+                    // Step 2.7.2. Split the parent of the one-node list consisting of child.
+                    split_the_parent(cx, &[&child]);
+                    // Step 2.7.3. Restore the values from values.
+                    restore_the_values(cx, values);
+                }
+            }
+            // Step 2.8. Abort these steps.
+            return;
+        }
+        // Step 3. Record the values of the one-node list consisting of node, and let values be the result.
+        let values = record_the_values(cx, vec![DomRoot::from_ref(self)]);
+        // Step 4. While node is not an allowed child of its parent,
+        // split the parent of the one-node list consisting of node.
+        loop {
+            let Some(parent) = self.GetParentNode() else {
+                break;
+            };
+            if is_allowed_child(
+                NodeOrString::from_node(self, cx.no_gc()),
+                NodeOrString::from_node(&parent, cx.no_gc()),
+            ) {
+                break;
+            }
+            split_the_parent(cx, &[self]);
+        }
+        // Step 5. Restore the values from values.
+        restore_the_values(cx, values);
+    }
+
+    /// <https://w3c.github.io/editing/docs/execCommand/#normalize-sublists>
+    pub(crate) fn normalize_sublists(&self, cx: &mut JSContext) {
+        let item_element = self
+            .downcast::<Element>()
+            .expect("item should be an element.");
+
+        // Step 1. If item is not an li or it is not editable or its parent is not editable, abort these steps.
+        if !self.is::<HTMLLIElement>() ||
+            !self.is_editable(cx) ||
+            !self
+                .GetParentElement()
+                .is_some_and(|parent| parent.upcast::<Node>().is_editable(cx))
+        {
+            return;
+        }
+
+        // Step 2. Let new item be null.
+        let mut new_item: Option<DomRoot<Element>> = None;
+
+        // Step 3. While item has an ol or ul child:
+        while self
+            .child_elements()
+            .any(|child| child.is::<HTMLOListElement>() || child.is::<HTMLUListElement>())
+        {
+            // Step 3.1. Let child be the last child of item.
+            let child = self.GetLastChild().expect("Must have a last child here.");
+
+            // Step 3.2. If child is an ol or ul, or new item is null and child is a Text node whose data consists of zero of more space characters:
+            if child.is::<HTMLOListElement>() ||
+                child.is::<HTMLUListElement>() ||
+                (new_item.is_none() &&
+                    child
+                        .downcast::<Text>()
+                        .is_some_and(|text| text.data().bytes().all(|byte| byte == b' ')))
+            {
+                // Step 3.2.1. Set new item to null.
+                new_item = None;
+
+                // Step 3.2.2. Insert child into the parent of item immediately following item, preserving ranges.
+                move_preserving_ranges(cx, &child, |cx| {
+                    item_element
+                        .insert_adjacent(cx, AdjacentPosition::AfterEnd, &child)
+                        .map(|elem| elem.expect("Should have inserted"))
+                });
+
+                continue;
+            }
+            // Step 3.3. Otherwise:
+            // Step 3.3.1. If new item is null,
+            //             let new item be the result of calling createElement("li") on the ownerDocument of item,
+            //             then insert new item into the parent of item immediately after item.
+            if new_item.is_none() {
+                new_item = Some(self.owner_document().create_element(cx, "li"));
+                item_element
+                    .insert_adjacent(cx, AdjacentPosition::AfterEnd, &child)
+                    .expect("Insertion should always work here.");
+            }
+
+            // Step 3.3.2. Insert child into new item as its first child, preserving ranges.
+            move_preserving_ranges(cx, &child, |cx| {
+                new_item
+                    .as_ref()
+                    .expect("Must have new item here")
+                    .downcast::<Element>()
+                    .expect("New item must be able to support children")
+                    .insert_adjacent(cx, AdjacentPosition::AfterBegin, &child)
+                    .map(|elem| elem.expect("Should have inserted"))
+            });
+        }
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#collapsed-block-prop>
-    pub(crate) fn is_collapsed_block_prop(&self) -> bool {
+    pub(crate) fn is_collapsed_block_prop(&self, cx: &mut JSContext) -> bool {
         // > A collapsed block prop is either a collapsed line break that is not an extraneous line break,
-
-        // TODO: Check for collapsed line break
-        if self
-            .downcast::<HTMLBRElement>()
-            .is_some_and(|br| !br.is_extraneous_line_break())
+        if self.is_collapsed_line_break(cx) &&
+            self.downcast::<HTMLBRElement>()
+                .is_some_and(|br| !br.is_extraneous_line_break(cx))
         {
             return true;
         }
@@ -1542,16 +1845,16 @@ impl Node {
         if !self.is::<Element>() {
             return false;
         };
-        if !self.is_inline_node() {
+        if !self.is_inline_node(cx) {
             return false;
         }
         let mut at_least_one_collapsed_block_prop = false;
         for child in self.children() {
-            if child.is_collapsed_block_prop() {
+            if child.is_collapsed_block_prop(cx) {
                 at_least_one_collapsed_block_prop = true;
                 continue;
             }
-            if child.is_invisible() {
+            if child.is_invisible(cx) {
                 continue;
             }
 
@@ -1562,12 +1865,12 @@ impl Node {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#follows-a-line-break>
-    fn follows_a_line_break(&self) -> bool {
+    fn follows_a_line_break(&self, cx: &mut JSContext) -> bool {
         // Step 1. Let offset be zero.
         let mut offset = 0;
         // Step 2. While (node, offset) is not a block boundary point:
         let mut node = DomRoot::from_ref(self);
-        while !node.is_block_boundary_point(offset) {
+        while !node.is_block_boundary_point(cx, offset) {
             // Step 2.2. If offset is zero or node has no children, set offset to node's index, then set node to its parent.
             if offset == 0 || node.children_count() == 0 {
                 offset = node.index();
@@ -1579,7 +1882,7 @@ impl Node {
             let Some(child) = child else {
                 return false;
             };
-            if child.is_visible() {
+            if child.is_visible(cx) {
                 return false;
             }
             // Step 2.3. Otherwise, set node to its child with index offset minus one, then set offset to node's length.
@@ -1591,17 +1894,17 @@ impl Node {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#precedes-a-line-break>
-    fn precedes_a_line_break(&self) -> bool {
+    fn precedes_a_line_break(&self, cx: &mut JSContext) -> bool {
         let mut node = DomRoot::from_ref(self);
         // Step 1. Let offset be node's length.
         let mut offset = node.len();
         // Step 2. While (node, offset) is not a block boundary point:
-        while !node.is_block_boundary_point(offset) {
+        while !node.is_block_boundary_point(cx, offset) {
             // Step 2.1. If node has a visible child with index offset, return false.
             if node
                 .children()
                 .nth(offset as usize)
-                .is_some_and(|child| child.is_visible())
+                .is_some_and(|child| child.is_visible(cx))
             {
                 return false;
             }
@@ -1676,7 +1979,12 @@ impl Node {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#canonicalize-whitespace>
-    pub(crate) fn canonicalize_whitespace(&self, offset: u32, fix_collapsed_space: bool) {
+    pub(crate) fn canonicalize_whitespace(
+        &self,
+        cx: &mut JSContext,
+        offset: u32,
+        fix_collapsed_space: bool,
+    ) {
         // Step 1. If node is neither editable nor an editing host, abort these steps.
         if !self.is_editable_or_editing_host() {
             return;
@@ -1690,24 +1998,24 @@ impl Node {
             // set start node to that child, then set start offset to start node's length.
             if start_offset > 0 {
                 let child = start_node.children().nth(start_offset as usize - 1);
-                if let Some(child) = child {
-                    if start_node.same_editing_host(&child) {
-                        start_node = child;
-                        start_offset = start_node.len();
-                        continue;
-                    }
+                if let Some(child) = child &&
+                    start_node.same_editing_host(&child)
+                {
+                    start_node = child;
+                    start_offset = start_node.len();
+                    continue;
                 };
             }
             // Step 3.2. Otherwise, if start offset is zero and start node does not follow a line break
             // and start node's parent is in the same editing host, set start offset to start node's index,
             // then set start node to its parent.
-            if start_offset == 0 && !start_node.follows_a_line_break() {
-                if let Some(parent) = start_node.GetParentNode() {
-                    if parent.same_editing_host(&start_node) {
-                        start_offset = start_node.index();
-                        start_node = parent;
-                    }
-                }
+            if start_offset == 0 &&
+                !start_node.follows_a_line_break(cx) &&
+                let Some(parent) = start_node.GetParentNode() &&
+                parent.same_editing_host(&start_node)
+            {
+                start_offset = start_node.index();
+                start_node = parent;
             }
             // Step 3.3. Otherwise, if start node is a Text node and its parent's resolved
             // value for "white-space" is neither "pre" nor "pre-wrap" and start offset is not zero
@@ -1716,6 +2024,7 @@ impl Node {
             if start_offset != 0 &&
                 start_node.downcast::<Text>().is_some_and(|text| {
                     text.has_whitespace_and_has_parent_with_whitespace_preserve(
+                        cx,
                         start_offset - 1,
                         &[&'\u{0020}', &'\u{00A0}'],
                     )
@@ -1732,71 +2041,72 @@ impl Node {
         // Step 5. Let length equal zero.
         let mut length = 0;
         // Step 6. Let collapse spaces be true if start offset is zero and start node follows a line break, otherwise false.
-        let mut collapse_spaces = start_offset == 0 && start_node.follows_a_line_break();
+        let mut collapse_spaces = start_offset == 0 && start_node.follows_a_line_break(cx);
         // Step 7. Repeat the following steps:
         loop {
             // Step 7.1. If end node has a child in the same editing host with index end offset,
             // set end node to that child, then set end offset to zero.
-            if let Some(child) = end_node.children().nth(end_offset as usize) {
-                if child.same_editing_host(&end_node) {
-                    end_node = child;
-                    end_offset = 0;
-                    continue;
-                }
+            if let Some(child) = end_node.children().nth(end_offset as usize) &&
+                child.same_editing_host(&end_node)
+            {
+                end_node = child;
+                end_offset = 0;
+                continue;
             }
             // Step 7.2. Otherwise, if end offset is end node's length
             // and end node does not precede a line break
             // and end node's parent is in the same editing host,
             // set end offset to one plus end node's index, then set end node to its parent.
-            if end_offset == end_node.len() && !end_node.precedes_a_line_break() {
-                if let Some(parent) = end_node.GetParentNode() {
-                    if parent.same_editing_host(&end_node) {
-                        end_offset = 1 + end_node.index();
-                        end_node = parent;
-                    }
-                }
+            if end_offset == end_node.len() &&
+                !end_node.precedes_a_line_break(cx) &&
+                let Some(parent) = end_node.GetParentNode() &&
+                parent.same_editing_host(&end_node)
+            {
+                end_offset = 1 + end_node.index();
+                end_node = parent;
                 continue;
             }
             // Step 7.3. Otherwise, if end node is a Text node and its parent's resolved value for "white-space"
             // is neither "pre" nor "pre-wrap"
             // and end offset is not end node's length and the end offsetth code unit of end node's data
             // is a space (0x0020) or non-breaking space (0x00A0):
-            if let Some(text) = end_node.downcast::<Text>() {
-                if text.has_whitespace_and_has_parent_with_whitespace_preserve(
+            if let Some(text) = end_node.downcast::<Text>() &&
+                text.has_whitespace_and_has_parent_with_whitespace_preserve(
+                    cx,
                     end_offset,
                     &[&'\u{0020}', &'\u{00A0}'],
-                ) {
-                    // Step 7.3.1. If fix collapsed space is true, and collapse spaces is true,
-                    // and the end offsetth code unit of end node's data is a space (0x0020):
-                    // call deleteData(end offset, 1) on end node, then continue this loop from the beginning.
-                    let has_space_at_offset = text
-                        .data()
-                        .chars()
-                        .nth(end_offset as usize)
-                        .is_some_and(|c| c == '\u{0020}');
-                    if fix_collapsed_space && collapse_spaces && has_space_at_offset {
-                        if text
-                            .upcast::<CharacterData>()
-                            .DeleteData(end_offset, 1)
-                            .is_err()
-                        {
-                            unreachable!("Invalid deletion for character at end offset");
-                        }
-                        continue;
+                )
+            {
+                // Step 7.3.1. If fix collapsed space is true, and collapse spaces is true,
+                // and the end offsetth code unit of end node's data is a space (0x0020):
+                // call deleteData(end offset, 1) on end node, then continue this loop from the beginning.
+                let has_space_at_offset = text
+                    .data()
+                    .chars()
+                    .nth(end_offset as usize)
+                    .is_some_and(|c| c == '\u{0020}');
+                if fix_collapsed_space && collapse_spaces && has_space_at_offset {
+                    if text
+                        .upcast::<CharacterData>()
+                        .DeleteData(cx, end_offset, 1)
+                        .is_err()
+                    {
+                        unreachable!("Invalid deletion for character at end offset");
                     }
-                    // Step 7.3.2. Set collapse spaces to true if the end offsetth code unit of
-                    // end node's data is a space (0x0020), false otherwise.
-                    collapse_spaces = text
-                        .data()
-                        .chars()
-                        .nth(end_offset as usize)
-                        .is_some_and(|c| c == '\u{0020}');
-                    // Step 7.3.3. Add one to end offset.
-                    end_offset += 1;
-                    // Step 7.3.4. Add one to length.
-                    length += 1;
                     continue;
                 }
+                // Step 7.3.2. Set collapse spaces to true if the end offsetth code unit of
+                // end node's data is a space (0x0020), false otherwise.
+                collapse_spaces = text
+                    .data()
+                    .chars()
+                    .nth(end_offset as usize)
+                    .is_some_and(|c| c == '\u{0020}');
+                // Step 7.3.3. Add one to end offset.
+                end_offset += 1;
+                // Step 7.3.4. Add one to length.
+                length += 1;
+                continue;
             }
             // Step 7.4. Otherwise, break from this loop.
             break;
@@ -1804,53 +2114,54 @@ impl Node {
         // Step 8. If fix collapsed space is true, then while (start node, start offset)
         // is before (end node, end offset):
         if fix_collapsed_space {
-            while bp_position(&start_node, start_offset, &end_node, end_offset) ==
-                Some(Ordering::Less)
+            while bp_position(cx.no_gc(), &start_node, start_offset, &end_node, end_offset) ==
+                Ordering::Less
             {
                 // Step 8.1. If end node has a child in the same editing host with index end offset − 1,
                 // set end node to that child, then set end offset to end node's length.
-                if end_offset > 0 {
-                    if let Some(child) = end_node.children().nth(end_offset as usize - 1) {
-                        if child.same_editing_host(&end_node) {
-                            end_node = child;
-                            end_offset = end_node.len();
-                            continue;
-                        }
-                    }
+                if end_offset > 0 &&
+                    let Some(child) = end_node.children().nth(end_offset as usize - 1) &&
+                    child.same_editing_host(&end_node)
+                {
+                    end_node = child;
+                    end_offset = end_node.len();
+                    continue;
                 }
                 // Step 8.2. Otherwise, if end offset is zero and end node's parent is in the same editing host,
                 // set end offset to end node's index, then set end node to its parent.
-                if let Some(parent) = end_node.GetParentNode() {
-                    if end_offset == 0 && parent.same_editing_host(&end_node) {
-                        end_offset = end_node.index();
-                        end_node = parent;
-                        continue;
-                    }
+                if let Some(parent) = end_node.GetParentNode() &&
+                    end_offset == 0 &&
+                    parent.same_editing_host(&end_node)
+                {
+                    end_offset = end_node.index();
+                    end_node = parent;
+                    continue;
                 }
                 // Step 8.3. Otherwise, if end node is a Text node and its parent's resolved value for "white-space"
                 // is neither "pre" nor "pre-wrap"
                 // and end offset is end node's length and the last code unit of end node's data
                 // is a space (0x0020) and end node precedes a line break:
-                if let Some(text) = end_node.downcast::<Text>() {
-                    if text.has_whitespace_and_has_parent_with_whitespace_preserve(
+                if let Some(text) = end_node.downcast::<Text>() &&
+                    text.has_whitespace_and_has_parent_with_whitespace_preserve(
+                        cx,
                         text.data().len() as u32,
                         &[&'\u{0020}'],
-                    ) && end_node.precedes_a_line_break()
+                    ) &&
+                    end_node.precedes_a_line_break(cx)
+                {
+                    // Step 8.3.1. Subtract one from end offset.
+                    end_offset -= 1;
+                    // Step 8.3.2. Subtract one from length.
+                    length -= 1;
+                    // Step 8.3.3. Call deleteData(end offset, 1) on end node.
+                    if text
+                        .upcast::<CharacterData>()
+                        .DeleteData(cx, end_offset, 1)
+                        .is_err()
                     {
-                        // Step 8.3.1. Subtract one from end offset.
-                        end_offset -= 1;
-                        // Step 8.3.2. Subtract one from length.
-                        length -= 1;
-                        // Step 8.3.3. Call deleteData(end offset, 1) on end node.
-                        if text
-                            .upcast::<CharacterData>()
-                            .DeleteData(end_offset, 1)
-                            .is_err()
-                        {
-                            unreachable!("Invalid deletion for character at end offset");
-                        }
-                        continue;
+                        unreachable!("Invalid deletion for character at end offset");
                     }
+                    continue;
                 }
                 // Step 8.4. Otherwise, break from this loop.
                 break;
@@ -1861,12 +2172,13 @@ impl Node {
         // non-breaking end is true if end offset is end node's length and end node precedes a line break, and false otherwise.
         let replacement_whitespace = Node::canonical_space_sequence(
             length,
-            start_offset == 0 && start_node.follows_a_line_break(),
-            end_offset == end_node.len() && end_node.precedes_a_line_break(),
+            start_offset == 0 && start_node.follows_a_line_break(cx),
+            end_offset == end_node.len() && end_node.precedes_a_line_break(cx),
         );
         let mut replacement_whitespace_chars = replacement_whitespace.chars();
         // Step 10. While (start node, start offset) is before (end node, end offset):
-        while bp_position(&start_node, start_offset, &end_node, end_offset) == Some(Ordering::Less)
+        while bp_position(cx.no_gc(), &start_node, start_offset, &end_node, end_offset) ==
+            Ordering::Less
         {
             // Step 10.1. If start node has a child with index start offset, set start node to that child, then set start offset to zero.
             if let Some(child) = start_node.children().nth(start_offset as usize) {
@@ -1894,13 +2206,13 @@ impl Node {
                     let character_data = start_node_as_text.upcast::<CharacterData>();
                     // Step 10.3.2.1. Call insertData(start offset, element) on start node.
                     if character_data
-                        .InsertData(start_offset, element.to_string().into())
+                        .InsertData(cx, start_offset, element.to_string().into())
                         .is_err()
                     {
                         unreachable!("Invalid insertion for character at start offset");
                     }
                     // Step 10.3.2.2. Call deleteData(start offset + 1, 1) on start node.
-                    if character_data.DeleteData(start_offset + 1, 1).is_err() {
+                    if character_data.DeleteData(cx, start_offset + 1, 1).is_err() {
                         unreachable!("Invalid deletion for character at start offset + 1");
                     }
                 }
@@ -1925,26 +2237,24 @@ impl Node {
         // Step 4. While ref is invisible but not an extraneous line break,
         // and ref does not equal node's parent, set ref to the node before it in tree order.
         loop {
-            if ref_.is_invisible() &&
+            if ref_.is_invisible(cx) &&
                 ref_.downcast::<HTMLBRElement>()
-                    .is_none_or(|br| !br.is_extraneous_line_break())
+                    .is_none_or(|br| !br.is_extraneous_line_break(cx)) &&
+                let Some(parent) = parent.as_ref() &&
+                ref_ != *parent
             {
-                if let Some(parent) = parent.as_ref() {
-                    if ref_ != *parent {
-                        ref_ = match ref_.preceding_nodes(parent).nth(0) {
-                            None => break,
-                            Some(node) => node,
-                        };
-                        continue;
-                    }
-                }
+                ref_ = match ref_.preceding_nodes(parent).nth(0) {
+                    None => break,
+                    Some(node) => node,
+                };
+                continue;
             }
             break;
         }
         // Step 5. If ref is an editable extraneous line break, remove it from its parent.
-        if ref_.is_editable() &&
+        if ref_.is_editable(cx) &&
             ref_.downcast::<HTMLBRElement>()
-                .is_some_and(|br| br.is_extraneous_line_break())
+                .is_some_and(|br| br.is_extraneous_line_break(cx))
         {
             assert!(ref_.has_parent());
             ref_.remove_self(cx);
@@ -1962,33 +2272,33 @@ impl Node {
         // Step 3. While ref is invisible but not an extraneous line break, and ref does not equal node,
         // set ref to the node before it in tree order.
         loop {
-            if ref_.is_invisible() &&
+            if ref_.is_invisible(cx) &&
                 *ref_ != *self &&
                 ref_.downcast::<HTMLBRElement>()
-                    .is_none_or(|br| !br.is_extraneous_line_break())
+                    .is_none_or(|br| !br.is_extraneous_line_break(cx)) &&
+                let Some(parent_of_ref) = ref_.GetParentNode()
             {
-                if let Some(parent_of_ref) = ref_.GetParentNode() {
-                    ref_ = match ref_.preceding_nodes(&parent_of_ref).nth(0) {
-                        None => break,
-                        Some(node) => node,
-                    };
-                    continue;
-                }
+                ref_ = match ref_.preceding_nodes(&parent_of_ref).nth(0) {
+                    None => break,
+                    Some(node) => node,
+                };
+                continue;
             }
             break;
         }
         // Step 4. If ref is an editable extraneous line break:
-        if ref_.is_editable() &&
+        if ref_.is_editable(cx) &&
             ref_.downcast::<HTMLBRElement>()
-                .is_some_and(|br| br.is_extraneous_line_break())
+                .is_some_and(|br| br.is_extraneous_line_break(cx))
         {
             // Step 4.1. While ref's parent is editable and invisible, set ref to its parent.
             loop {
-                if let Some(parent) = ref_.GetParentNode() {
-                    if parent.is_editable() && parent.is_invisible() {
-                        ref_ = parent;
-                        continue;
-                    }
+                if let Some(parent) = ref_.GetParentNode() &&
+                    parent.is_editable(cx) &&
+                    parent.is_invisible(cx)
+                {
+                    ref_ = parent;
+                    continue;
                 }
                 break;
             }
@@ -2016,18 +2326,22 @@ impl Node {
             self.remove_self(cx);
         } else {
             rooted_vec!(let children <- self.children().map(|child| DomRoot::as_traced(&child)));
-            split_the_parent(cx, children.r());
+            split_the_parent(cx, children.as_ref_slice());
         }
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#effective-command-value>
-    pub(crate) fn effective_command_value(&self, command: &CommandName) -> Option<DOMString> {
+    pub(crate) fn effective_command_value(
+        &self,
+        cx: &mut JSContext,
+        command: &CommandName,
+    ) -> Option<DOMString> {
         // Step 1. If neither node nor its parent is an Element, return null.
         // Step 2. If node is not an Element, return the effective command value of its parent for command.
         let Some(element) = self.downcast::<Element>() else {
             return self
                 .GetParentElement()
-                .and_then(|parent| parent.upcast::<Node>().effective_command_value(command));
+                .and_then(|parent| parent.upcast::<Node>().effective_command_value(cx, command));
         };
         match command {
             // Step 3. If command is "createLink" or "unlink":
@@ -2039,11 +2353,11 @@ impl Node {
                         node.downcast::<HTMLAnchorElement>().and_then(|anchor| {
                             anchor
                                 .upcast::<Element>()
-                                .get_attribute(&local_name!("href"))
+                                .get_attribute_string_value(&local_name!("href"))
                         })
                     {
                         // Step 3.3. Return the value of node's href attribute.
-                        return Some(DOMString::from(&**anchor_value.value()));
+                        return Some(anchor_value.into());
                     }
                     current_node = node.GetParentNode();
                 }
@@ -2054,10 +2368,17 @@ impl Node {
             CommandName::BackColor | CommandName::HiliteColor => {
                 // Step 4.1. While the resolved value of "background-color" on node is any fully transparent value,
                 // and node's parent is an Element, set node to its parent.
-                // TODO
-                // Step 4.2. Return the resolved value of "background-color" for node.
-                // TODO
-                None
+                let mut current_element = Some(DomRoot::from_ref(element));
+                while let Some(element) = current_element {
+                    if let Some(background_color) =
+                        CssPropertyName::BackgroundColor.resolved_value_for_node(cx, &element)
+                    {
+                        // Step 4.2. Return the resolved value of "background-color" for node.
+                        return Some(background_color);
+                    }
+                    current_element = element.upcast::<Node>().GetParentElement();
+                }
+                Some(DOMString::from_static("rgba(0, 0, 0, 0)"))
             },
             // Step 5. If command is "subscript" or "superscript":
             CommandName::Subscript | CommandName::Superscript => {
@@ -2068,15 +2389,17 @@ impl Node {
                 // Step 5.2. While node is an inline node:
                 let mut current_node = Some(DomRoot::from_ref(self));
                 while let Some(node) = current_node {
-                    if !node.is_inline_node() {
+                    if !node.is_inline_node(cx) {
                         break;
                     }
-                    // Step 5.2.1. If node is a sub, set affected by subscript to true.
-                    if *element.local_name() == local_name!("sub") {
-                        affected_by_subscript = true;
-                    } else if *element.local_name() == local_name!("sup") {
-                        // Step 5.2.2. Otherwise, if node is a sup, set affected by superscript to true.
-                        affected_by_superscript = true;
+                    if let Some(element) = node.downcast::<Element>() {
+                        // Step 5.2.1. If node is a sub, set affected by subscript to true.
+                        if *element.local_name() == local_name!("sub") {
+                            affected_by_subscript = true;
+                        } else if *element.local_name() == local_name!("sup") {
+                            // Step 5.2.2. Otherwise, if node is a sup, set affected by superscript to true.
+                            affected_by_superscript = true;
+                        }
                     }
                     // Step 5.2.3. Set node to its parent.
                     current_node = node.GetParentNode();
@@ -2084,11 +2407,11 @@ impl Node {
                 Some(match (affected_by_subscript, affected_by_superscript) {
                     // Step 5.3. If affected by subscript and affected by superscript are both true,
                     // return the string "mixed".
-                    (true, true) => "mixed".into(),
+                    (true, true) => DOMString::from_static("mixed"),
                     // Step 5.4. If affected by subscript is true, return "subscript".
-                    (true, false) => "subscript".into(),
+                    (true, false) => DOMString::from_static("subscript"),
                     // Step 5.5. If affected by superscript is true, return "superscript".
-                    (false, true) => "superscript".into(),
+                    (false, true) => DOMString::from_static("superscript"),
                     // Step 5.6. Return null.
                     (false, false) => return None,
                 })
@@ -2096,29 +2419,96 @@ impl Node {
             // Step 6. If command is "strikethrough",
             // and the "text-decoration" property of node or any of its ancestors has resolved value containing "line-through",
             // return "line-through". Otherwise, return null.
-            CommandName::Strikethrough => Some("line-through".into()).filter(|_| {
-                self.inclusive_ancestors(ShadowIncluding::No).any(|node| {
+            CommandName::Strikethrough => self
+                .inclusive_ancestors(ShadowIncluding::No)
+                .any(|node| {
                     node.downcast::<Element>()
                         .and_then(|element| {
-                            CssPropertyName::TextDecorationLine.resolved_value_for_node(element)
+                            CssPropertyName::TextDecorationLine.resolved_value_for_node(cx, element)
                         })
                         .is_some_and(|property| property.contains("line-through"))
                 })
-            }),
+                .then_some(DOMString::from_static("line-through")),
             // Step 7. If command is "underline",
             // and the "text-decoration" property of node or any of its ancestors has resolved value containing "underline",
             // return "underline". Otherwise, return null.
-            CommandName::Underline => Some("underline".into()).filter(|_| {
-                self.inclusive_ancestors(ShadowIncluding::No).any(|node| {
+            CommandName::Underline => self
+                .inclusive_ancestors(ShadowIncluding::No)
+                .any(|node| {
                     node.downcast::<Element>()
                         .and_then(|element| {
-                            CssPropertyName::TextDecorationLine.resolved_value_for_node(element)
+                            CssPropertyName::TextDecorationLine.resolved_value_for_node(cx, element)
                         })
                         .is_some_and(|property| property.contains("underline"))
                 })
-            }),
+                .then_some(DOMString::from_static("underline")),
             // Step 8. Return the resolved value for node of the relevant CSS property for command.
-            _ => command.resolved_value_for_node(element),
+            _ => command.resolved_value_for_node(cx, element),
         }
+    }
+
+    /// <https://w3c.github.io/editing/docs/execCommand/#collapsed-line-break>
+    pub(crate) fn is_collapsed_line_break(&self, cx: &mut JSContext) -> bool {
+        // > A collapsed line break is a br that begins a line box which has nothing else in it,
+        // > and therefore has zero height.
+        //
+        // This also takes into account a newly created text node with the only value "\n", since
+        // that's what browsers insert when the white-space CSS property indicates it has pre-formatted
+        // content.
+        if !self.is::<HTMLBRElement>() &&
+            !self
+                .downcast::<Text>()
+                .is_some_and(|text| text.data().as_str() == "\n")
+        {
+            return false;
+        }
+
+        // Inspired by the reverse-engineered implementation from Ladybird, we look at DOM nodes to
+        // figure out what "nothing else in it" means. However, we don't follow the logic from Ladybird
+        // completely, as the end-condition for block nodes is different.
+        //
+        // If the next node contains some text, then it is not collapsed. This would be the case where
+        // there is a `<br>some text`.
+        //
+        // In any other case, we either have inline or block nodes. For inline nodes, it means that these
+        // nodes would be rendered on the same line. In that case, we also aren't collapsed. For example
+        // when there is a `<br><span></span>`
+        //
+        // Only in the case that a `<br>` is followed by nothing (whitespace or no nodes) leading immediately
+        // to a block node, it is considered collapsed.
+        let Some(editing_host) = self.editing_host_of() else {
+            return false;
+        };
+        let root = self
+            .block_node_of(cx)
+            // It could be that all ancestors up to and including the editing host are all inline. In that case
+            // we should only consider up to the editing host, as it acts as the bounding box for considering
+            // whether something is collapsed.
+            .filter(|block_node| editing_host.is_ancestor_of(block_node))
+            .unwrap_or(editing_host);
+
+        for following in self.following_nodes(&root, ShadowIncluding::No) {
+            if let Some(text) = following.downcast::<Text>() {
+                if text.is_whitespace_node(cx) {
+                    continue;
+                }
+                return false;
+            }
+
+            // This is checking if we have nodes like comments, which we should not consider for this algorithm
+            let Some(element) = following.downcast::<Element>() else {
+                continue;
+            };
+
+            if following.is_block_node(cx) {
+                return true;
+            }
+
+            if element.is_void() {
+                return false;
+            }
+        }
+
+        true
     }
 }

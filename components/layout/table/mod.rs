@@ -1,7 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-#![allow(rustdoc::private_intra_doc_links)]
+#![expect(rustdoc::private_intra_doc_links)]
 
 //! # HTML Tables (╯°□°)╯︵ ┻━┻
 //!
@@ -72,8 +72,8 @@ use std::ops::Range;
 
 use app_units::Au;
 use atomic_refcell::AtomicRef;
-pub(crate) use construct::AnonymousTableContent;
 pub use construct::TableBuilder;
+pub(crate) use construct::{AnonymousTableContent, AnonymousTableContentElement};
 use euclid::{Point2D, Size2D, UnknownUnit, Vector2D};
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
@@ -83,14 +83,13 @@ use style::properties::ComputedValues;
 use style::properties::style_structs::Font;
 use style::selector_parser::PseudoElement;
 
-use super::flow::BlockFormattingContext;
 use crate::cell::{ArcRefCell, WeakRefCell};
 use crate::dom::WeakLayoutBox;
-use crate::flow::BlockContainer;
+use crate::flow::{BlockContainer, BlockFormattingContext, BlockFormattingContextKind};
 use crate::formatting_contexts::{
     IndependentFormattingContext, IndependentFormattingContextContents,
 };
-use crate::fragment_tree::BaseFragmentInfo;
+use crate::fragment_tree::{BaseFragmentInfo, Fragment};
 use crate::geom::PhysicalVec;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::style_ext::BorderStyleColor;
@@ -201,15 +200,42 @@ impl Table {
         &mut self,
         context: &SharedStyleContext,
         new_style: &Arc<ComputedValues>,
+        base: &LayoutBoxBase,
     ) {
         self.style = new_style.clone();
-        self.grid_style = context
+        let new_grid_style = context
             .stylist
             .style_for_anonymous::<ServoDangerousStyleElement>(
                 &context.guards,
                 &PseudoElement::ServoTableGrid,
                 new_style,
             );
+
+        // Update the style of the fragments of the table grid. This is typically handled in
+        // `LayoutBoxBase::repair_style()`, but the table grid doesn't have a `LayoutBoxBase`.
+        // The fragments of the table grid are children of the fragments of the table wrapper,
+        // but there can also be fragments of table captions, so we need to check.
+        for fragment in base.fragments.borrow().iter() {
+            if let Some(children) = fragment.children() {
+                for child_fragment in &*children {
+                    if let Fragment::Box(box_fragment) = child_fragment &&
+                        Arc::ptr_eq(&self.grid_style, &box_fragment.style.borrow())
+                    {
+                        child_fragment.repair_style(&new_grid_style);
+                    }
+                }
+            }
+            fragment.repair_style(new_style);
+        }
+        self.grid_style = new_grid_style;
+    }
+
+    pub(crate) fn subtree_size(&self) -> usize {
+        self.slots
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(TableSlot::subtree_size)
+            .sum()
     }
 }
 
@@ -239,6 +265,7 @@ impl TableSlotCell {
         let contents = IndependentFormattingContextContents::Flow(BlockFormattingContext {
             contents: BlockContainer::BlockLevelBoxes(Vec::new()),
             contains_floats: false,
+            kind: BlockFormattingContextKind::table_cell(),
         });
         let propagated_data =
             PropagatedBoxTreeData::default().disallowing_percentage_table_columns();
@@ -296,6 +323,13 @@ impl std::fmt::Debug for TableSlot {
 impl TableSlot {
     fn new_spanned(offset: TableSlotOffset) -> Self {
         Self::Spanned(vec![offset])
+    }
+
+    pub(crate) fn subtree_size(&self) -> usize {
+        match self {
+            TableSlot::Cell(cell) => cell.borrow().context.subtree_size(),
+            TableSlot::Spanned(..) | TableSlot::Empty => 0,
+        }
     }
 }
 

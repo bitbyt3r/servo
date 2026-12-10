@@ -2,19 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use bytes::Bytes;
 use content_security_policy as csp;
 use headers::{ContentType, HeaderMap, HeaderMapExt};
+use js::context::JSContext;
 use net_traits::request::{
     CredentialsMode, Destination, RequestBody, RequestId, create_request_body_with_content,
 };
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
+use script_bindings::str::DOMString;
 use servo_url::ServoUrl;
 use stylo_atoms::Atom;
 
 use crate::conversions::Convert;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::root::DomRoot;
 use crate::dom::csp::Violation;
 use crate::dom::csppolicyviolationreport::{
     CSPReportUriViolationReport, SecurityPolicyViolationReport,
@@ -25,10 +27,12 @@ use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::securitypolicyviolationevent::SecurityPolicyViolationEvent;
 use crate::dom::types::GlobalScope;
-use crate::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
-use crate::network_listener::{FetchResponseListener, ResourceTimingListener, submit_timing};
-use crate::script_runtime::CanGc;
-use crate::task::TaskOnce;
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
+use crate::fetch::network_listener::{
+    FetchResponseListener, ResourceTimingListener, submit_timing,
+};
+use crate::tasks::task::TaskOnce;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 pub(crate) struct CSPViolationReportTask {
     global: Trusted<GlobalScope>,
@@ -52,20 +56,18 @@ impl CSPViolationReportTask {
         }
     }
 
-    fn fire_violation_event(&self, can_gc: CanGc) {
+    fn fire_violation_event(&self, cx: &mut JSContext) {
         let event = SecurityPolicyViolationEvent::new(
+            cx,
             &self.global.root(),
             Atom::from("securitypolicyviolation"),
             EventBubbles::Bubbles,
             EventCancelable::NotCancelable,
             EventComposed::Composed,
             &self.violation_report.clone().convert(),
-            can_gc,
         );
 
-        event
-            .upcast::<Event>()
-            .fire(&self.event_target.root(), can_gc);
+        event.upcast::<Event>().fire(cx, &self.event_target.root());
     }
 
     /// <https://www.w3.org/TR/CSP/#deprecated-serialize-violation>
@@ -76,7 +78,7 @@ impl CSPViolationReportTask {
         };
         // Step 4. Return the result of serialize an infra value to JSON bytes given «[ "csp-report" → body ]».
         Some(create_request_body_with_content(
-            &serde_json::to_string(&report_body).unwrap_or("".to_owned()),
+            serde_json::to_string(&report_body).unwrap_or_default(),
         ))
     }
 
@@ -108,9 +110,10 @@ impl CSPViolationReportTask {
                 "application/csp-report".parse::<mime::Mime>().unwrap(),
             ));
             let request_body = self.serialize_violation();
-            let request = create_a_potential_cors_request(
+            let url = ensure_blob_referenced_by_url_is_kept_alive(&global, endpoint.clone());
+            let request = create_a_potential_cors_request_with_claim(
                 None,
-                endpoint.clone(),
+                url,
                 Destination::Report,
                 None,
                 None,
@@ -124,10 +127,7 @@ impl CSPViolationReportTask {
             // Step 3.4.2.4. Fetch request. The result will be ignored.
             global.fetch(
                 request,
-                CSPReportUriFetchListener {
-                    endpoint,
-                    global: Trusted::new(&global),
-                },
+                CSPReportUriFetchListener { endpoint },
                 global.task_manager().networking_task_source().into(),
             );
         }
@@ -138,11 +138,11 @@ impl CSPViolationReportTask {
 /// <https://w3c.github.io/webappsec-csp/#report-violation>
 /// > Queue a task to run the following steps:
 impl TaskOnce for CSPViolationReportTask {
-    fn run_once(self, cx: &mut js::context::JSContext) {
+    fn run_once(self, cx: &mut JSContext) {
         // > If target implements EventTarget, fire an event named securitypolicyviolation
         // > that uses the SecurityPolicyViolationEvent interface
         // > at target with its attributes initialized as follows:
-        self.fire_violation_event(CanGc::from_cx(cx));
+        self.fire_violation_event(cx);
         // Step 3.4. If violation’s policy’s directive set contains a directive named "report-uri" directive:
         if let Some(report_uri_directive) = self
             .violation_policy
@@ -165,7 +165,7 @@ impl TaskOnce for CSPViolationReportTask {
             // Step 3.5.3. Generate and queue a report with the following arguments:
             ReportingObserver::generate_and_queue_a_report(
                 &self.global.root(),
-                "csp-violation".into(),
+                DOMString::from_static("csp-violation"),
                 Some(body),
                 report_to_directive.value.join(" ").into(),
             )
@@ -176,16 +176,15 @@ impl TaskOnce for CSPViolationReportTask {
 struct CSPReportUriFetchListener {
     /// Endpoint URL of this request.
     endpoint: ServoUrl,
-    /// The global object fetching the report uri violation
-    global: Trusted<GlobalScope>,
 }
 
 impl FetchResponseListener for CSPReportUriFetchListener {
-    fn process_request_body(&mut self, _: RequestId) {}
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
 
     fn process_response(
         &mut self,
-        _: &mut js::context::JSContext,
+        _: &mut JSContext,
+        _: &GlobalScope,
         _: RequestId,
         fetch_metadata: Result<FetchMetadata, NetworkError>,
     ) {
@@ -194,32 +193,37 @@ impl FetchResponseListener for CSPReportUriFetchListener {
 
     fn process_response_chunk(
         &mut self,
-        _: &mut js::context::JSContext,
+        _: &mut JSContext,
+        _: &GlobalScope,
         _: RequestId,
-        chunk: Vec<u8>,
+        chunk: Bytes,
     ) {
         _ = chunk;
     }
 
     fn process_response_eof(
         self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
+        global: &GlobalScope,
         _: RequestId,
         response: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
-        submit_timing(cx, &self, &response, &timing)
+        submit_timing(cx, global, &self, &response, &timing)
     }
 
-    fn process_csp_violations(&mut self, _request_id: RequestId, _violations: Vec<Violation>) {}
+    fn process_csp_violations(
+        &mut self,
+        _cx: &mut JSContext,
+        _: &GlobalScope,
+        _request_id: RequestId,
+        _violations: Vec<Violation>,
+    ) {
+    }
 }
 
 impl ResourceTimingListener for CSPReportUriFetchListener {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         (InitiatorType::Other, self.endpoint.clone())
-    }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.global.root()
     }
 }

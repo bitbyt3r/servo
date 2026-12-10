@@ -8,19 +8,21 @@ use malloc_size_of_derive::MallocSizeOf;
 use servo_media_streams::{MediaSocket, MediaStreamId};
 
 use crate::analyser_node::AnalyserNode;
+use crate::audio_node::{AudioNodeEngine, AudioNodeInit, AudioNodeMessage, BlockInfo, ChannelInfo};
 use crate::biquad_filter_node::BiquadFilterNode;
 use crate::block::{Chunk, FRAMES_PER_BLOCK, Tick};
 use crate::buffer_source_node::AudioBufferSourceNode;
 use crate::channel_node::{ChannelMergerNode, ChannelSplitterNode};
 use crate::constant_source_node::ConstantSourceNode;
 use crate::context::{AudioContextOptions, ProcessingState, StateChangeResult};
+use crate::convolver_node::ConvolverNode;
+use crate::delay_node::DelayNode;
 use crate::gain_node::GainNode;
 use crate::graph::{AudioGraph, InputPort, NodeId, OutputPort, PortId};
 use crate::iir_filter_node::IIRFilterNode;
 use crate::media_element_source_node::MediaElementSourceNode;
 use crate::media_stream_destination_node::MediaStreamDestinationNode;
 use crate::media_stream_source_node::MediaStreamSourceNode;
-use crate::node::{AudioNodeEngine, AudioNodeInit, AudioNodeMessage, BlockInfo, ChannelInfo};
 use crate::offline_sink::OfflineAudioSink;
 use crate::oscillator_node::OscillatorNode;
 use crate::panner_node::PannerNode;
@@ -150,8 +152,11 @@ impl AudioRenderThread {
         sample_rate: f32,
         graph: AudioGraph,
         options: AudioContextOptions,
+        client_context_id: servo_media_traits::ClientContextId,
     ) -> Result<Self, AudioSinkError> {
-        let sink_factory = Box::new(|| B::make_sink().map(|s| Box::new(s) as Box<dyn AudioSink>));
+        let sink_factory = Box::new(move || {
+            B::make_sink(&client_context_id).map(|s| Box::new(s) as Box<dyn AudioSink>)
+        });
         let reader_factory = Box::new(|id, sample_rate| B::make_streamreader(id, sample_rate));
         let sink = match options {
             AudioContextOptions::RealTimeAudioContext(_) => Sink::RealTime(sink_factory()?),
@@ -184,9 +189,16 @@ impl AudioRenderThread {
         sample_rate: f32,
         graph: AudioGraph,
         options: AudioContextOptions,
+        client_context_id: servo_media_traits::ClientContextId,
         init_sender: Sender<Result<(), AudioSinkError>>,
     ) {
-        let mut thread = match Self::prepare_thread::<B>(sender, sample_rate, graph, options) {
+        let mut thread = match Self::prepare_thread::<B>(
+            sender,
+            sample_rate,
+            graph,
+            options,
+            client_context_id,
+        ) {
             Ok(thread) => {
                 let _ = init_sender.send(Ok(()));
                 thread
@@ -215,6 +227,7 @@ impl AudioRenderThread {
             AudioNodeInit::BiquadFilterNode(options) => {
                 Box::new(BiquadFilterNode::new(options, ch, self.sample_rate))
             },
+            AudioNodeInit::DelayNode(options) => Box::new(DelayNode::new(options, ch)),
             AudioNodeInit::GainNode(options) => Box::new(GainNode::new(options, ch)),
             AudioNodeInit::StereoPannerNode(options) => {
                 Box::new(StereoPannerNode::new(options, ch))
@@ -234,6 +247,7 @@ impl AudioRenderThread {
             AudioNodeInit::ConstantSourceNode(options) => {
                 Box::new(ConstantSourceNode::new(options, ch))
             },
+            AudioNodeInit::ConvolverNode(options) => Box::new(ConvolverNode::new(options, ch)),
             AudioNodeInit::MediaStreamDestinationNode(socket) => {
                 is_dest = true;
                 Box::new(MediaStreamDestinationNode::new(
@@ -245,7 +259,9 @@ impl AudioRenderThread {
             },
             AudioNodeInit::ChannelSplitterNode => Box::new(ChannelSplitterNode::new(ch)),
             AudioNodeInit::WaveShaperNode(options) => Box::new(WaveShaperNode::new(options, ch)),
-            AudioNodeInit::MediaElementSourceNode => Box::new(MediaElementSourceNode::new(ch)),
+            AudioNodeInit::MediaElementSourceNode => {
+                Box::new(MediaElementSourceNode::new(ch, self.sample_rate))
+            },
             AudioNodeInit::IIRFilterNode(options) => Box::new(IIRFilterNode::new(options, ch)),
             _ => unimplemented!(),
         };
@@ -269,10 +285,15 @@ impl AudioRenderThread {
             return Chunk::explicit_silence();
         }
 
+        let media_time = match self.sink {
+            Sink::RealTime(ref sink) => sink.media_time_for_next_block(),
+            Sink::Offline(_) => None,
+        };
         let info = BlockInfo {
             sample_rate: self.sample_rate,
             frame: self.current_frame,
             time: self.current_time,
+            media_time,
         };
         self.graph.process(&info)
     }

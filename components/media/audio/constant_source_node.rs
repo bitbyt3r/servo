@@ -2,13 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::any::Any;
+
 use malloc_size_of_derive::MallocSizeOf;
 
-use crate::block::{Chunk, Tick};
-use crate::node::{
+use crate::audio_node::{
     AudioNodeEngine, AudioNodeType, AudioScheduledSourceNodeMessage, BlockInfo, ChannelInfo,
     OnEndedCallback, ShouldPlay,
 };
+use crate::block::{Chunk, Tick};
 use crate::param::{Param, ParamType};
 
 #[derive(Copy, Clone, Debug, MallocSizeOf)]
@@ -72,8 +74,10 @@ impl AudioNodeEngine for ConstantSourceNode {
             while let Some(mut frame) = iter.next() {
                 let tick = frame.tick();
                 if tick < start_at {
+                    // AudioParam must still be updated because they are a function of time.
+                    self.update_parameters(info, frame.tick());
                     continue;
-                } else if tick > stop_at {
+                } else if tick >= stop_at {
                     break;
                 }
                 if self.update_parameters(info, frame.tick()) {
@@ -93,6 +97,10 @@ impl AudioNodeEngine for ConstantSourceNode {
             ParamType::Offset => &mut self.offset,
             _ => panic!("Unknown param {:?} for the offset", id),
         }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
     }
     make_message_handler!(AudioScheduledSourceNode: handle_source_node_message);
 }

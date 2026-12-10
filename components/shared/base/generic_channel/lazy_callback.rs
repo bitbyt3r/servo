@@ -24,7 +24,6 @@ use malloc_size_of::{MallocSizeOf as MallocSizeOfTrait, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use servo_config::opts;
 
 use crate::generic_channel::{GenericCallback, SendError, SendResult, use_ipc};
 
@@ -75,7 +74,11 @@ where
                     cb.send(value)
                 } else {
                     // Init callback
-                    if let Ok(cb) = callback_receiver.borrow_mut().take().unwrap().recv() {
+                    let Some(receiver) = callback_receiver.borrow_mut().take() else {
+                        log::error!("Could not get callback. Callback_receiver already taken");
+                        return Err(SendError::Disconnected);
+                    };
+                    if let Ok(cb) = receiver.recv() {
                         let _ = callback.set(cb);
                         callback.get().unwrap().send(value)
                     } else {
@@ -131,7 +134,7 @@ where
                 // pointer we can leak.
                 // We additionally need to Box to get a thin pointer.
                 let cloned_callback = Box::new(wrapped_callback.clone());
-                let sender_clone_addr = Box::leak(cloned_callback) as *mut _ as usize;
+                let sender_clone_addr = Box::into_raw(cloned_callback) as *mut _ as usize;
                 s.serialize_newtype_variant("CallbackSetter", 1, "InProcess", &sender_clone_addr)
             },
         }
@@ -220,10 +223,7 @@ where
     T: Serialize + for<'de> Deserialize<'de> + Send + 'static,
 {
     /// This sets the callback.
-    pub fn set_callback<F: FnMut(Result<T, ipc_channel::IpcError>) + Send + 'static>(
-        self,
-        mut callback: F,
-    ) {
+    pub fn set_callback<F: FnMut(Result<T, SendError>) + Send + 'static>(self, mut callback: F) {
         match self.0 {
             CallbackSetterVariants::InProcess(sender) => {
                 let callback = GenericCallback::new(callback).expect("Could not create callback");
@@ -275,7 +275,7 @@ pub fn lazy_callback<T>() -> (LazyCallback<T>, CallbackSetter<T>)
 where
     T: Serialize + for<'de> Deserialize<'de> + Send + 'static,
 {
-    if opts::get().multiprocess || opts::get().force_ipc {
+    if use_ipc() {
         lazy_callback_ipc()
     } else {
         lazy_callback_inprocess()
@@ -285,7 +285,7 @@ where
 #[cfg(test)]
 mod single_process_callback_test {
     use crate::generic_channel::lazy_callback::{lazy_callback_inprocess, lazy_callback_ipc};
-    use crate::generic_channel::{CallbackSetter, LazyCallback};
+    use crate::generic_channel::{CallbackSetter, LazyCallback, SendError};
     fn test_lazy_callback(callback: LazyCallback<bool>, callback_setter: CallbackSetter<bool>) {
         let t1 = std::thread::spawn(move || {
             callback.send(true).expect("Could not send");
@@ -302,6 +302,15 @@ mod single_process_callback_test {
         t1.join().expect("error joining thread");
         t2.join().expect("error joining thread");
         assert_eq!(receiver.recv().unwrap().unwrap(), true);
+    }
+
+    #[test]
+    fn lazy_callback_already_taken_receiver_returns_disconnected() {
+        let (callback, callback_setter) = lazy_callback_inprocess::<bool>();
+        drop(callback_setter);
+
+        assert!(matches!(callback.send(true), Err(SendError::Disconnected)));
+        assert!(matches!(callback.send(true), Err(SendError::Disconnected)));
     }
 
     #[test]

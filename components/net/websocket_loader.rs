@@ -16,14 +16,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_tungstenite::WebSocketStream;
 use async_tungstenite::tokio::{ConnectStream, client_async_tls_with_connector_and_config};
-use base64::Engine;
 use futures::stream::StreamExt;
+use headers::{
+    Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
+};
 use http::HeaderMap;
 use http::header::{self, HeaderName, HeaderValue};
-use ipc_channel::ipc::IpcSender;
 use log::{debug, trace, warn};
 use net_traits::request::{RequestBuilder, RequestMode};
 use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
+use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use servo_base::generic_channel::CallbackSetter;
 use servo_url::ServoUrl;
 use tokio::net::TcpStream;
@@ -55,7 +57,7 @@ pub fn create_handshake_request(
     let mut headers = HeaderMap::new();
     headers.insert(
         "Origin",
-        HeaderValue::from_str(&request.url.origin().ascii_serialization())?,
+        HeaderValue::from_str(request.url.origin().ascii_serialization().as_ref())?,
     );
 
     let host = format!(
@@ -65,22 +67,25 @@ pub fn create_handshake_request(
             .ok_or_else(|| Error::Url(UrlError::NoHostName))?
     );
     headers.insert("Host", HeaderValue::from_str(&host)?);
+
     // https://websockets.spec.whatwg.org/#concept-websocket-establish
     // 3. Append (`Upgrade`, `websocket`) to request’s header list.
-    headers.insert("Upgrade", HeaderValue::from_static("websocket"));
+    headers.typed_insert(Upgrade::websocket());
 
     // 4. Append (`Connection`, `Upgrade`) to request’s header list.
-    headers.insert("Connection", HeaderValue::from_static("upgrade"));
+    headers.typed_insert(Connection::upgrade());
 
     // 5. Let keyValue be a nonce consisting of a randomly selected 16-byte value that has been
     // forgiving-base64-encoded and isomorphic encoded.
-    let key = HeaderValue::from_str(&tungstenite::handshake::client::generate_key()).unwrap();
+    let mut nonce: [u8; 16] = [0; 16];
+    rand::fill(&mut nonce);
+    let sec_websocket_key_header: SecWebsocketKey = nonce.into();
 
     // 6. Append (`Sec-WebSocket-Key`, keyValue) to request’s header list.
-    headers.insert("Sec-WebSocket-Key", key);
+    headers.typed_insert(sec_websocket_key_header);
 
     // 7. Append (`Sec-WebSocket-Version`, `13`) to request’s header list.
-    headers.insert("Sec-Websocket-Version", HeaderValue::from_static("13"));
+    headers.typed_insert(SecWebsocketVersion::V13);
 
     // 8. For each protocol in protocols, combine (`Sec-WebSocket-Protocol`, protocol) in request’s
     // header list.
@@ -103,15 +108,10 @@ pub fn create_handshake_request(
     }
 
     if request.url.password().is_some() || request.url.username() != "" {
-        let basic = base64::engine::general_purpose::STANDARD.encode(format!(
-            "{}:{}",
+        headers.typed_insert(Authorization::basic(
             request.url.username(),
-            request.url.password().unwrap_or("")
+            request.url.password().unwrap_or(""),
         ));
-        headers.insert(
-            "Authorization",
-            HeaderValue::from_str(&format!("Basic {}", basic))?,
-        );
     }
     Ok(request.headers(headers).build())
 }
@@ -145,12 +145,11 @@ fn process_ws_response(
         if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
             continue;
         }
-        if let Ok(s) = std::str::from_utf8(cookie_bytes) {
-            if let Some(cookie) =
+        if let Ok(s) = std::str::from_utf8(cookie_bytes) &&
+            let Some(cookie) =
                 ServoCookie::from_cookie_string(s, resource_url, CookieSource::HTTP)
-            {
-                jar.push(cookie, resource_url, CookieSource::HTTP);
-            }
+        {
+            jar.push(cookie, resource_url, CookieSource::HTTP);
         }
     }
 
@@ -164,6 +163,7 @@ fn process_ws_response(
 
 #[derive(Debug)]
 enum DomMsg {
+    Abort,
     Send(Message),
     Close(Option<(u16, String)>),
 }
@@ -180,6 +180,10 @@ fn setup_dom_listener(
         let dom_action = message.expect("Ws dom_action message to deserialize");
         trace!("handling WS DOM action: {:?}", dom_action);
         match dom_action {
+            WebSocketDomAction::Abort => {
+                initiated_close.store(true, Ordering::SeqCst);
+                let _ = sender.send(DomMsg::Abort);
+            },
             WebSocketDomAction::SendMessage(MessageData::Text(data)) => {
                 if let Err(e) = sender.send(DomMsg::Send(Message::Text(data.into()))) {
                     warn!("Error sending websocket message: {:?}", e);
@@ -211,7 +215,7 @@ fn setup_dom_listener(
 /// on the WS tokio runtime.
 async fn run_ws_loop(
     mut dom_receiver: UnboundedReceiver<DomMsg>,
-    resource_event_sender: IpcSender<WebSocketNetworkEvent>,
+    resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
     mut stream: WebSocketStream<ConnectStream>,
 ) {
     loop {
@@ -223,6 +227,7 @@ async fn run_ws_loop(
                     None => break,
                 };
                 match dom_msg {
+                    DomMsg::Abort => break,
                     DomMsg::Send(m) => {
                         if let Err(e) = stream.send(m).await {
                             warn!("error sending websocket message: {:?}", e);
@@ -305,7 +310,7 @@ async fn run_ws_loop(
 /// listening loop will be started.
 pub(crate) async fn start_websocket(
     http_state: Arc<HttpState>,
-    resource_event_sender: IpcSender<WebSocketNetworkEvent>,
+    resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
     protocols: &[String],
     client: &net_traits::request::Request,
     tls_config: TlsConfig,
@@ -314,7 +319,7 @@ pub(crate) async fn start_websocket(
     trace!("starting WS connection to {}", client.url());
 
     let initiated_close = Arc::new(AtomicBool::new(false));
-    let dom_receiver = setup_dom_listener(dom_action_receiver, initiated_close.clone());
+    let mut dom_receiver = setup_dom_listener(dom_action_receiver, initiated_close.clone());
 
     let url = client.url();
     let host = replace_host(url.host_str().expect("URL has no host"));
@@ -330,28 +335,38 @@ pub(crate) async fn start_websocket(
         .port_or_known_default()
         .ok_or_else(|| Error::Url(UrlError::UnableToConnect("Unknown port".into())))?;
 
-    let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
-    let socket = try_socket.map_err(Error::Io)?;
-    let connector = TlsConnector::from(Arc::new(tls_config));
+    // Race the entire connection attempt (including DNS, TCP and TLS) against
+    // cancellation, so a stalled handshake cannot retain the DOM callback.
+    let connection = async {
+        let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
+        let socket = try_socket.map_err(Error::Io)?;
+        let connector = TlsConnector::from(Arc::new(tls_config));
 
-    // TODO(pylbrecht): move request conversion to a separate function
-    let mut original_url = client.original_url();
-    if original_url.scheme() == "ws" && url.scheme() == "https" {
-        original_url.as_mut_url().set_scheme("wss").unwrap();
-    }
-    let mut builder =
-        ClientRequestBuilder::new(original_url.as_str().parse().expect("unable to parse URI"));
-    for (key, value) in client.headers.iter() {
-        builder = builder.with_header(
-            key.as_str(),
-            value
-                .to_str()
-                .expect("unable to convert header value to string"),
-        );
-    }
+        // TODO(pylbrecht): move request conversion to a separate function
+        let mut original_url = client.original_url();
+        if original_url.scheme() == "ws" && url.scheme() == "https" {
+            original_url.as_mut_url().set_scheme("wss").unwrap();
+        }
+        let mut builder =
+            ClientRequestBuilder::new(original_url.as_str().parse().expect("unable to parse URI"));
+        for (key, value) in client.headers.iter() {
+            builder = builder.with_header(
+                key.as_str(),
+                value
+                    .to_str()
+                    .expect("unable to convert header value to string"),
+            );
+        }
 
-    let (stream, response) =
-        client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await?;
+        client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await
+    };
+    let (stream, response) = select! {
+        biased;
+        // No messages can be sent while CONNECTING, so the first DOM action
+        // must be Abort or Close. Dropping `connection` releases the pending socket.
+        _ = dom_receiver.recv() => return Err(Error::ConnectionClosed),
+        result = connection => result?,
+    };
 
     let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols)?;
 

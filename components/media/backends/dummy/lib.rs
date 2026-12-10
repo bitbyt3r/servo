@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-extern crate ipc_channel;
 extern crate servo_media;
 extern crate servo_media_audio;
 extern crate servo_media_player;
@@ -15,7 +14,8 @@ use std::ops::Range;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
-use ipc_channel::ipc::IpcSender;
+use malloc_size_of_derive::MallocSizeOf;
+use servo_base::generic_channel::GenericCallback;
 use servo_media::{Backend, BackendInit, MediaInstanceError, SupportsMediaType};
 use servo_media_audio::block::{Block, Chunk};
 use servo_media_audio::context::{AudioContext, AudioContextOptions};
@@ -87,7 +87,7 @@ impl Backend for DummyBackend {
         &self,
         _id: &ClientContextId,
         _: StreamType,
-        _: IpcSender<PlayerEvent>,
+        _: GenericCallback<PlayerEvent>,
         _: Option<Arc<Mutex<dyn video::VideoFrameRenderer>>>,
         _: Option<Arc<Mutex<dyn audio::AudioRenderer>>>,
         _: Box<dyn PlayerGLContext>,
@@ -129,7 +129,7 @@ impl AudioBackend for DummyBackend {
         Box::new(DummyAudioDecoder)
     }
 
-    fn make_sink() -> Result<Self::Sink, AudioSinkError> {
+    fn make_sink(_: &ClientContextId) -> Result<Self::Sink, AudioSinkError> {
         Ok(DummyAudioSink)
     }
     fn make_streamreader(
@@ -140,6 +140,7 @@ impl AudioBackend for DummyBackend {
     }
 }
 
+#[derive(MallocSizeOf)]
 pub struct DummyPlayer;
 
 pub struct DummyStreamReader;
@@ -191,6 +192,14 @@ impl Player for DummyPlayer {
     }
 
     fn set_input_size(&self, _: u64) -> Result<(), PlayerError> {
+        Ok(())
+    }
+
+    fn set_seekable(&self, _: bool) -> Result<(), PlayerError> {
+        Ok(())
+    }
+
+    fn set_download_buffering_enabled(&self, _: bool) -> Result<(), PlayerError> {
         Ok(())
     }
 
@@ -248,6 +257,7 @@ impl AudioDecoder for DummyAudioDecoder {
     fn decode(&self, _: Vec<u8>, _: AudioDecoderCallbacks, _: Option<AudioDecoderOptions>) {}
 }
 
+#[derive(MallocSizeOf)]
 pub struct DummySocket;
 
 impl MediaSocket for DummySocket {

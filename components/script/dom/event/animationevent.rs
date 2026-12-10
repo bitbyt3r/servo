@@ -3,7 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::{
@@ -12,12 +15,10 @@ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::{
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct AnimationEvent {
@@ -25,7 +26,7 @@ pub(crate) struct AnimationEvent {
     #[no_trace]
     animation_name: Atom,
     elapsed_time: Finite<f32>,
-    pseudo_element: DOMString,
+    pseudo_element: TracedDOMString,
 }
 
 impl AnimationEvent {
@@ -34,31 +35,31 @@ impl AnimationEvent {
             event: Event::new_inherited(),
             animation_name: Atom::from(init.animationName.clone()),
             elapsed_time: init.elapsedTime,
-            pseudo_element: init.pseudoElement.clone(),
+            pseudo_element: init.pseudoElement.clone().traced(),
         }
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         type_: Atom,
         init: &AnimationEventInit,
-        can_gc: CanGc,
     ) -> DomRoot<AnimationEvent> {
-        Self::new_with_proto(window, None, type_, init, can_gc)
+        Self::new_with_proto(cx, window, None, type_, init)
     }
 
     fn new_with_proto(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
         type_: Atom,
         init: &AnimationEventInit,
-        can_gc: CanGc,
     ) -> DomRoot<AnimationEvent> {
         let ev = reflect_dom_object_with_proto(
+            cx,
             Box::new(AnimationEvent::new_inherited(init)),
             window,
             proto,
-            can_gc,
         );
         {
             let event = ev.upcast::<Event>();
@@ -71,18 +72,18 @@ impl AnimationEvent {
 impl AnimationEventMethods<crate::DomTypeHolder> for AnimationEvent {
     /// <https://drafts.csswg.org/css-animations/#dom-animationevent-animationevent>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         type_: DOMString,
         init: &AnimationEventInit,
     ) -> DomRoot<AnimationEvent> {
-        AnimationEvent::new_with_proto(window, proto, Atom::from(type_), init, can_gc)
+        AnimationEvent::new_with_proto(cx, window, proto, Atom::from(type_), init)
     }
 
     /// <https://drafts.csswg.org/css-animations/#interface-animationevent-attributes>
     fn AnimationName(&self) -> DOMString {
-        DOMString::from(&*self.animation_name)
+        TracedDOMString::from(self.animation_name.clone()).root()
     }
 
     /// <https://drafts.csswg.org/css-animations/#interface-animationevent-attributes>
@@ -92,7 +93,7 @@ impl AnimationEventMethods<crate::DomTypeHolder> for AnimationEvent {
 
     /// <https://drafts.csswg.org/css-animations/#interface-animationevent-attributes>
     fn PseudoElement(&self) -> DOMString {
-        self.pseudo_element.clone()
+        self.pseudo_element.clone().root()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>

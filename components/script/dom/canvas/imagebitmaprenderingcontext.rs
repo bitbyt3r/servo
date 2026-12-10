@@ -6,25 +6,25 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use euclid::default::Size2D;
+use js::context::JSContext;
 use paint_api::SerializableImageData;
 use pixels::Snapshot;
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::Epoch;
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{ImageDescriptor, ImageFormat, ImageKey};
 
 use crate::canvas_context::{CanvasContext, CanvasHelpers, HTMLCanvasElementOrOffscreenCanvas};
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::ImageBitmapMethods;
 use crate::dom::bindings::codegen::Bindings::ImageBitmapRenderingContextBinding::ImageBitmapRenderingContextMethods;
 use crate::dom::bindings::codegen::UnionTypes::HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas;
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::node::node::NodeTraits;
-use crate::script_runtime::CanGc;
 
 /// <https://html.spec.whatwg.org/multipage/#imagebitmaprenderingcontext>
 #[dom_struct]
@@ -60,16 +60,16 @@ impl ImageBitmapRenderingContext {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         canvas: &RootedHTMLCanvasElementOrOffscreenCanvas,
-        can_gc: CanGc,
     ) -> DomRoot<ImageBitmapRenderingContext> {
         reflect_dom_object(
+            cx,
             Box::new(ImageBitmapRenderingContext::new_inherited(
                 HTMLCanvasElementOrOffscreenCanvas::from(canvas),
             )),
             global,
-            can_gc,
         )
     }
 
@@ -91,7 +91,7 @@ impl ImageBitmapRenderingContext {
             pixels::SnapshotPixelFormat::RGBA => ImageFormat::RGBA8,
             pixels::SnapshotPixelFormat::BGRA => ImageFormat::BGRA8,
         };
-        let shared = snapshot.to_shared();
+        let shared = snapshot.into_shared();
         let descriptor = ImageDescriptor {
             format,
             size: DeviceIntSize::new(size.width as i32, size.height as i32),

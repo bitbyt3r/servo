@@ -5,9 +5,11 @@ use std::cell::RefCell;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace, QualName, local_name, ns};
+use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
 use js::jsval::NullValue;
 use js::rust::HandleValue;
-use script_bindings::conversions::SafeToJSValConvertible;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::TrustedTypePolicyFactoryBinding::{
@@ -19,7 +21,7 @@ use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrTrustedScriptOrTrust
 use crate::dom::bindings::conversions::root_from_handlevalue;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object_with_cx};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::CspReporting;
@@ -31,7 +33,6 @@ use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::trustedtypes::trustedtypepolicy::{TrustedType, TrustedTypePolicy};
 use crate::dom::types::WorkerGlobalScope;
 use crate::dom::window::Window;
-use crate::script_runtime::{CanGc, JSContext};
 
 #[dom_struct]
 pub struct TrustedTypePolicyFactory {
@@ -48,10 +49,12 @@ pub(crate) static DEFAULT_SCRIPT_SINK_GROUP: &str = "'script'";
 impl Convert<DOMString> for TrustedTypeOrString {
     fn convert(self) -> DOMString {
         match self {
-            TrustedTypeOrString::TrustedHTML(trusted_html) => trusted_html.data().clone(),
-            TrustedTypeOrString::TrustedScript(trusted_script) => trusted_script.data().clone(),
+            TrustedTypeOrString::TrustedHTML(trusted_html) => trusted_html.data().clone().root(),
+            TrustedTypeOrString::TrustedScript(trusted_script) => {
+                trusted_script.data().clone().root()
+            },
             TrustedTypeOrString::TrustedScriptURL(trusted_script_url) => {
-                trusted_script_url.data().clone()
+                trusted_script_url.data().clone().root()
             },
             TrustedTypeOrString::String(str_) => str_,
         }
@@ -67,14 +70,14 @@ impl TrustedTypePolicyFactory {
         }
     }
 
-    pub(crate) fn new(cx: &mut js::context::JSContext, global: &GlobalScope) -> DomRoot<Self> {
-        reflect_dom_object_with_cx(Box::new(Self::new_inherited()), global, cx)
+    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
+        reflect_dom_object(cx, Box::new(Self::new_inherited()), global)
     }
 
     /// <https://www.w3.org/TR/trusted-types/#create-trusted-type-policy-algorithm>
     fn create_trusted_type_policy(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         policy_name: String,
         options: &TrustedTypePolicyOptions,
         global: &GlobalScope,
@@ -85,9 +88,14 @@ impl TrustedTypePolicyFactory {
             // Content Security Policy? algorithm with global, policyName and factory’s created policy names value.
             let policy_names = self.policy_names.borrow();
             let policy_names: Vec<&str> = policy_names.iter().map(String::as_ref).collect();
-            let allowed_by_csp = global
-                .get_csp_list()
-                .is_trusted_type_policy_creation_allowed(global, &policy_name, &policy_names);
+            let allowed_by_csp = global.call_on_csp_list(|csp_list| {
+                csp_list.is_trusted_type_policy_creation_allowed(
+                    cx,
+                    global,
+                    &policy_name,
+                    &policy_names,
+                )
+            });
 
             // Step 2: If allowedByCSP is "Blocked", throw a TypeError and abort further steps.
             if !allowed_by_csp {
@@ -189,7 +197,7 @@ impl TrustedTypePolicyFactory {
 
     /// <https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation>
     pub(crate) fn get_trusted_types_compliant_attribute_value(
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         element_namespace: &Namespace,
         element_name: &LocalName,
         attribute: &str,
@@ -198,8 +206,7 @@ impl TrustedTypePolicyFactory {
         global: &GlobalScope,
     ) -> Fallible<DOMString> {
         // Step 1. If attributeNs is the empty string, set attributeNs to null.
-        let attribute_namespace =
-            attribute_namespace.and_then(|a| if *a == ns!() { None } else { Some(a) });
+        let attribute_namespace = attribute_namespace.filter(|a| **a != ns!());
         // Step 2. Set attributeData to the result of Get Trusted Type data for attribute algorithm,
         // with the following arguments:
         let Some(attribute_data) = Self::get_trusted_type_data_for_attribute(
@@ -243,7 +250,7 @@ impl TrustedTypePolicyFactory {
 
     /// <https://w3c.github.io/trusted-types/dist/spec/#process-value-with-a-default-policy-algorithm>
     pub(crate) fn process_value_with_default_policy(
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         expected_type: TrustedType,
         global: &GlobalScope,
         input: DOMString,
@@ -258,14 +265,12 @@ impl TrustedTypePolicyFactory {
         // Step 2: Let policyValue be the result of executing Get Trusted Type policy value,
         // with the following arguments:
         rooted!(&in(cx) let mut trusted_type_name_value = NullValue());
-        expected_type.as_ref().safe_to_jsval(
-            cx.into(),
-            trusted_type_name_value.handle_mut(),
-            CanGc::from_cx(cx),
-        );
+        expected_type
+            .as_ref()
+            .to_jsval(cx, trusted_type_name_value.handle_mut());
 
         rooted!(&in(cx) let mut sink_value = NullValue());
-        sink.safe_to_jsval(cx.into(), sink_value.handle_mut(), CanGc::from_cx(cx));
+        sink.to_jsval(cx, sink_value.handle_mut());
 
         let arguments = vec![trusted_type_name_value.handle(), sink_value.handle()];
         let policy_value = default_policy.get_trusted_type_policy_value(
@@ -275,6 +280,7 @@ impl TrustedTypePolicyFactory {
             arguments,
             false,
         );
+        #[expect(clippy::question_mark, reason = "better match the spec")]
         let data_string = match policy_value {
             // Step 3: If the algorithm threw an error, rethrow the error and abort the following steps.
             Err(error) => return Err(error),
@@ -290,7 +296,7 @@ impl TrustedTypePolicyFactory {
     /// Step 1 is implemented by the caller
     /// <https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-compliant-string-algorithm>
     pub(crate) fn get_trusted_type_compliant_string(
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         expected_type: TrustedType,
         global: &GlobalScope,
         input: DOMString,
@@ -299,9 +305,9 @@ impl TrustedTypePolicyFactory {
     ) -> Fallible<DOMString> {
         // Step 2: Let requireTrustedTypes be the result of executing Does sink type require trusted types?
         // algorithm, passing global, sinkGroup, and true.
-        let require_trusted_types = global
-            .get_csp_list()
-            .does_sink_type_require_trusted_types(sink_group, true);
+        let require_trusted_types = global.call_on_csp_list(|csp_list| {
+            csp_list.does_sink_type_require_trusted_types(sink_group, true)
+        });
         // Step 3: If requireTrustedTypes is false, return stringified input and abort these steps.
         if !require_trusted_types {
             return Ok(input);
@@ -322,14 +328,15 @@ impl TrustedTypePolicyFactory {
                 // Step 6.1: Let disposition be the result of executing Should sink type mismatch violation
                 // be blocked by Content Security Policy? algorithm, passing global,
                 // stringified input as source, sinkGroup and sink.
-                let is_blocked = global
-                    .get_csp_list()
-                    .should_sink_type_mismatch_violation_be_blocked_by_csp(
+                let is_blocked = global.call_on_csp_list(|csp_list| {
+                    csp_list.should_sink_type_mismatch_violation_be_blocked_by_csp(
+                        cx,
                         global,
                         sink,
                         sink_group,
                         &input.str(),
-                    );
+                    )
+                });
                 // Step 6.2: If disposition is “Allowed”, return stringified input and abort further steps.
                 if !is_blocked {
                     Ok(input)
@@ -349,10 +356,10 @@ impl TrustedTypePolicyFactory {
 
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-isscript>
     pub(crate) fn is_trusted_script(
-        cx: JSContext,
+        cx: &mut JSContext,
         value: HandleValue,
     ) -> Result<DomRoot<TrustedScript>, ()> {
-        root_from_handlevalue::<TrustedScript>(value, cx)
+        root_from_handlevalue::<TrustedScript>(cx, value)
     }
 }
 
@@ -360,30 +367,30 @@ impl TrustedTypePolicyFactoryMethods<crate::DomTypeHolder> for TrustedTypePolicy
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-createpolicy>
     fn CreatePolicy(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         policy_name: DOMString,
         options: &TrustedTypePolicyOptions,
     ) -> Fallible<DomRoot<TrustedTypePolicy>> {
-        self.create_trusted_type_policy(cx, policy_name.to_string(), options, &self.global())
+        self.create_trusted_type_policy(cx, String::from(policy_name), options, &self.global())
     }
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-ishtml>
-    fn IsHTML(&self, cx: JSContext, value: HandleValue) -> bool {
-        root_from_handlevalue::<TrustedHTML>(value, cx).is_ok()
+    fn IsHTML(&self, cx: &mut JSContext, value: HandleValue) -> bool {
+        root_from_handlevalue::<TrustedHTML>(cx, value).is_ok()
     }
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-isscript>
-    fn IsScript(&self, cx: JSContext, value: HandleValue) -> bool {
+    fn IsScript(&self, cx: &mut JSContext, value: HandleValue) -> bool {
         TrustedTypePolicyFactory::is_trusted_script(cx, value).is_ok()
     }
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-isscripturl>
-    fn IsScriptURL(&self, cx: JSContext, value: HandleValue) -> bool {
-        root_from_handlevalue::<TrustedScriptURL>(value, cx).is_ok()
+    fn IsScriptURL(&self, cx: &mut JSContext, value: HandleValue) -> bool {
+        root_from_handlevalue::<TrustedScriptURL>(cx, value).is_ok()
     }
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-emptyhtml>
-    fn EmptyHTML(&self, cx: &mut js::context::JSContext) -> DomRoot<TrustedHTML> {
+    fn EmptyHTML(&self, cx: &mut JSContext) -> DomRoot<TrustedHTML> {
         TrustedHTML::new(cx, DOMString::new(), &self.global())
     }
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-emptyscript>
-    fn EmptyScript(&self, cx: &mut js::context::JSContext) -> DomRoot<TrustedScript> {
+    fn EmptyScript(&self, cx: &mut JSContext) -> DomRoot<TrustedScript> {
         TrustedScript::new(cx, DOMString::new(), &self.global())
     }
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedtypepolicyfactory-getattributetype>
@@ -450,31 +457,31 @@ impl TrustedTypePolicyFactoryMethods<crate::DomTypeHolder> for TrustedTypePolicy
             interface.local == local_name!("iframe") &&
             property == "srcdoc"
         {
-            expected_type = Some(DOMString::from("TrustedHTML"))
+            expected_type = Some(DOMString::from_static("TrustedHTML"))
         } else if interface.ns == ns!(html) &&
             interface.local == local_name!("script") &&
             property == "innerText"
         {
-            expected_type = Some(DOMString::from("TrustedScript"))
+            expected_type = Some(DOMString::from_static("TrustedScript"))
         } else if interface.ns == ns!(html) &&
             interface.local == local_name!("script") &&
             property == "src"
         {
-            expected_type = Some(DOMString::from("TrustedScriptURL"))
+            expected_type = Some(DOMString::from_static("TrustedScriptURL"))
         } else if interface.ns == ns!(html) &&
             interface.local == local_name!("script") &&
             property == "text"
         {
-            expected_type = Some(DOMString::from("TrustedScript"))
+            expected_type = Some(DOMString::from_static("TrustedScript"))
         } else if interface.ns == ns!(html) &&
             interface.local == local_name!("script") &&
             property == "textContent"
         {
-            expected_type = Some(DOMString::from("TrustedScript"))
+            expected_type = Some(DOMString::from_static("TrustedScript"))
         } else if property == "innerHTML" {
-            expected_type = Some(DOMString::from("TrustedHTML"))
+            expected_type = Some(DOMString::from_static("TrustedHTML"))
         } else if property == "outerHTML" {
-            expected_type = Some(DOMString::from("TrustedHTML"))
+            expected_type = Some(DOMString::from_static("TrustedHTML"))
         }
         // Step 6: Return expectedType.
         expected_type
@@ -486,7 +493,7 @@ impl TrustedTypePolicyFactoryMethods<crate::DomTypeHolder> for TrustedTypePolicy
 }
 
 impl GlobalScope {
-    fn trusted_types(&self, cx: &mut js::context::JSContext) -> DomRoot<TrustedTypePolicyFactory> {
+    fn trusted_types(&self, cx: &mut JSContext) -> DomRoot<TrustedTypePolicyFactory> {
         if let Some(window) = self.downcast::<Window>() {
             return window.TrustedTypes(cx);
         }

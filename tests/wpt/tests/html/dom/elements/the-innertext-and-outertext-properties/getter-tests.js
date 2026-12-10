@@ -115,7 +115,9 @@ testText("<div style='display:none'>abc", "abc", "display:none container");
 testText("<div style='display:none'>abc  def", "abc  def", "No whitespace compression in display:none container");
 testText("<div style='display:none'> abc def ", " abc def ", "No removal of leading/trailing whitespace in display:none container");
 testText("<div>123<span style='display:none'>abc", "123", "display:none child not rendered");
+testText("<div>123<p style='display:none'>abc", "123", "display:none p child not rendered");
 testText("<div style='display:none'><span id='target'>abc", "abc", "display:none container with non-display-none target child");
+testText("<div style='display:none'><p id='target'>abc", "abc", "display:none container with non-display-none p target child");
 testTextInSVG("<div id='target'>abc", "abc", "non-display-none child of svg");
 testTextInSVG("<div style='display:none' id='target'>abc", "abc", "display:none child of svg");
 testTextInSVG("<div style='display:none'><div id='target'>abc", "abc", "child of display:none child of svg");
@@ -201,7 +203,7 @@ testText("<select><optgroup class='poke-optgroup'></select>", "", "<optgroup> co
 testText("<select><optgroup><option>abc</select>", "abc", "<optgroup> containing <option>");
 testText("<select><option class='poke-div'>123</select>", "123\nabc", "<div> in <option>");
 testText("<div>a<optgroup></optgroup>bc", "a\nbc", "empty <optgroup> in <div>");
-testText("<div>a<optgroup>123</optgroup>bc", "a\nbc", "<optgroup> in <div>");
+testText("<div>a<optgroup>123</optgroup>bc", "a\n123\nbc", "<optgroup> in <div>");
 testText("<div>a<option></option>bc", "a\nbc", "empty <option> in <div>");
 testText("<div>a<option>123</option>bc", "a\n123\nbc", "<option> in <div>");
 testText("<select><option>one</option><div><optgroup label=optgroup><div><option><span>two", "one\ntwo");

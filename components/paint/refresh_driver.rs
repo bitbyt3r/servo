@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Sender, select};
+use crossbeam_channel::{RecvTimeoutError, Sender};
 use embedder_traits::{EventLoopWaker, RefreshDriver};
 use log::warn;
 use servo_constellation_traits::EmbedderToConstellationMessage;
@@ -61,7 +61,18 @@ impl BaseRefreshDriver {
         }
     }
 
-    pub(crate) fn notify_will_paint(&self, painter: &mut Painter) {
+    /// Notify the observers that a frame is about to be painted. Returns whether they were
+    /// notified, which they are not while waiting for the next frame to start. When they
+    /// are not notified, it is the caller's responsibility to ensure that a paint happens
+    /// once the next frame starts, so that the observers are notified then.
+    pub(crate) fn notify_will_paint(&self, painter: &mut Painter) -> bool {
+        // If we are still waiting for the frame to timeout this paint was caused for some
+        // non-animation related reason and we should wait until the frame start to notify the
+        // observers.
+        if self.wait_to_paint() {
+            return false;
+        }
+
         // Limit the borrow of `self.observers` to the minimum here.
         let still_has_observers = {
             let mut observers = self.observers.borrow_mut();
@@ -72,6 +83,7 @@ impl BaseRefreshDriver {
         if still_has_observers {
             self.observe_next_frame();
         }
+        true
     }
 
     fn observe_next_frame(&self) {
@@ -207,19 +219,19 @@ impl Default for TimerRefreshDriver {
                 let mut scheduler = TimerScheduler::default();
 
                 loop {
-                    select! {
-                        recv(receiver) -> message => {
-                            match message {
-                                Ok(TimerThreadMessage::Request(request)) => {
-                                    scheduler.schedule_timer(request);
-                                },
-                                _ => return,
-                            }
-                        },
-                        recv(scheduler.wait_channel()) -> _message => {
-                            scheduler.dispatch_completed_timers();
-                        },
+                    let recv_result = match scheduler.next_deadline() {
+                        Some(deadline) => receiver.recv_deadline(deadline),
+                        None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
+                    match recv_result {
+                        Ok(TimerThreadMessage::Request(request)) => {
+                            scheduler.schedule_timer(request);
+                        },
+                        Err(RecvTimeoutError::Timeout) => scheduler.dispatch_completed_timers(),
+                        Ok(TimerThreadMessage::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                            return;
+                        },
+                    }
                 }
             })
             .expect("Could not create RefreshDriver timer thread.");

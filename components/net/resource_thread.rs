@@ -8,29 +8,30 @@ use std::borrow::ToOwned;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::thread;
 
 use cookie::Cookie;
-use crossbeam_channel::Sender;
-use devtools_traits::DevtoolsControlMsg;
 use embedder_traits::GenericEmbedderProxy;
 use hyper_serde::Serde;
-use ipc_channel::ipc::IpcSender;
-use log::{debug, trace, warn};
+use log::{debug, trace};
+use malloc_size_of_derive::MallocSizeOf;
 use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
 use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::pub_domains::public_suffix_list_size_of;
-use net_traits::request::{Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId};
+use net_traits::request::{
+    BackpressureMode, Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId,
+};
 use net_traits::response::{Response, ResponseInit};
 use net_traits::{
-    AsyncRuntime, CookieAsyncResponse, CookieData, CookieSource, CoreResourceMsg,
+    AsyncRuntime, ChannelFetchTaskTarget, CookieData, CookieSource, CoreResourceMsg,
     CoreResourceThread, CustomResponseMediator, DiscardFetch, FetchChannels, FetchTaskTarget,
-    ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
+    NetworkError, ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
     WebSocketNetworkEvent,
 };
 use parking_lot::{Mutex, RwLock};
+use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, ReportsChan,
     perform_memory_report,
@@ -42,12 +43,11 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
-    self, CallbackSetter, GenericCallback, GenericReceiver, GenericReceiverSet,
-    GenericSelectionResult,
+    self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
+    GenericSender,
 };
-use servo_base::id::CookieStoreId;
 use servo_url::{ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, watch};
 
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
@@ -59,13 +59,13 @@ use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
 use crate::fetch::methods::{
-    AutoRequestBodyStreamCloser, CancellationListener, FetchContext,
+    AutoRequestBodyStreamCloser, BackpressureListener, CancellationListener, FetchContext,
     SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
     transfers_request_body_stream_to_later_manual_redirect,
 };
 use crate::filemanager_thread::FileManager;
 use crate::hsts::{self, HstsList};
-use crate::http_cache::HttpCache;
+use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
@@ -87,11 +87,12 @@ fn load_root_cert_store_from_file(file_path: String) -> io::Result<Vec<Certifica
 /// Returns a tuple of (public, private) senders to the new threads.
 #[expect(clippy::too_many_arguments)]
 pub fn new_resource_threads(
-    devtools_sender: Option<Sender<DevtoolsControlMsg>>,
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
     time_profiler_chan: ProfilerChan,
     mem_profiler_chan: MemProfilerChan,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-    config_dir: Option<PathBuf>,
+    storage_directory: PathBuf,
+    cache_directory: PathBuf,
     certificate_path: Option<String>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
@@ -112,7 +113,8 @@ pub fn new_resource_threads(
         time_profiler_chan,
         mem_profiler_chan,
         embedder_proxy,
-        config_dir,
+        storage_directory,
+        cache_directory,
         ca_certificates,
         ignore_certificate_errors,
         protocols,
@@ -127,11 +129,12 @@ pub fn new_resource_threads(
 /// Create a CoreResourceThread
 #[expect(clippy::too_many_arguments)]
 pub fn new_core_resource_thread(
-    devtools_sender: Option<Sender<DevtoolsControlMsg>>,
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
     time_profiler_chan: ProfilerChan,
     mem_profiler_chan: MemProfilerChan,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-    config_dir: Option<PathBuf>,
+    storage_directory: PathBuf,
+    cache_directory: PathBuf,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
@@ -160,11 +163,11 @@ pub fn new_core_resource_thread(
 
             let mut channel_manager = ResourceChannelManager {
                 resource_manager,
-                config_dir,
+                storage_directory,
                 ca_certificates,
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
-                cookie_listeners: Default::default(),
+                backpressure_channels: Default::default(),
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -177,6 +180,7 @@ pub fn new_core_resource_thread(
                         refresh_receiver,
                         protocols,
                         embedder_proxy,
+                        cache_directory,
                     )
                 },
                 String::from("network-cache-reporter"),
@@ -190,36 +194,36 @@ pub fn new_core_resource_thread(
 
 struct ResourceChannelManager {
     resource_manager: CoreResourceManager,
-    config_dir: Option<PathBuf>,
+    storage_directory: PathBuf,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
-    cookie_listeners: FxHashMap<CookieStoreId, GenericCallback<CookieAsyncResponse>>,
+    backpressure_channels: FxHashMap<RequestId, watch::Sender<u64>>,
 }
 
 /// This returns a tuple HttpState and a private HttpState.
 fn create_http_states(
-    config_dir: Option<&Path>,
+    storage_directory: PathBuf,
+    cache_directory: PathBuf,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 ) -> (Arc<HttpState>, Arc<HttpState>) {
-    let mut hsts_list = HstsList::default();
-    let mut auth_cache = AuthCache::default();
-    let mut cookie_jar = CookieStorage::new(150);
-    if let Some(config_dir) = config_dir {
-        servo_base::read_json_from_file(&mut auth_cache, config_dir, "auth_cache.json");
-        servo_base::read_json_from_file(&mut hsts_list, config_dir, "hsts_list.json");
-        servo_base::read_json_from_file(&mut cookie_jar, config_dir, "cookie_jar.json");
-    }
+    let auth_cache =
+        servo_base::read_json_from_file(&storage_directory, "auth_cache.json").unwrap_or_default();
+    let hsts_list =
+        servo_base::read_json_from_file(&storage_directory, "hsts_list.json").unwrap_or_default();
+    let cookie_jar = servo_base::read_json_from_file(&storage_directory, "cookie_jar.json")
+        .unwrap_or_else(|_| CookieStorage::new(150));
 
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
         auth_cache: RwLock::new(auth_cache),
+        cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
-        http_cache: HttpCache::default(),
+        http_cache: HttpCache::new(HttpCacheAssignment::Public(cache_directory)),
         client: create_http_client(create_tls_config(
             ca_certificates.clone(),
             ignore_certificate_errors,
@@ -234,8 +238,9 @@ fn create_http_states(
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(150)),
         auth_cache: RwLock::new(AuthCache::default()),
+        cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
-        http_cache: HttpCache::default(),
+        http_cache: HttpCache::new(HttpCacheAssignment::Private),
         client: create_http_client(create_tls_config(
             ca_certificates,
             ignore_certificate_errors,
@@ -259,9 +264,11 @@ impl ResourceChannelManager {
         refresh_receiver: GenericReceiver<CoreResourceMsg>,
         protocols: Arc<ProtocolRegistry>,
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+        cache_directory: PathBuf,
     ) {
         let (public_http_state, private_http_state) = create_http_states(
-            self.config_dir.as_deref(),
+            self.storage_directory.clone(),
+            cache_directory,
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
             embedder_proxy,
@@ -273,15 +280,17 @@ impl ResourceChannelManager {
         let reporter_id = rx_set.add(memory_reporter);
         let revoker_id = rx_set.add(revoke_receiver);
         let refresh_id = rx_set.add(refresh_receiver);
+        let mut selector = rx_set.selector();
 
-        loop {
-            for received in rx_set.select().into_iter() {
-                // Handles case where profiler thread shuts down before resource thread.
+        'outer: loop {
+            for received in selector.select().into_iter() {
                 match received {
+                    // Handles case where profiler thread shuts down before resource thread.
                     GenericSelectionResult::ChannelClosed(_) => continue,
                     GenericSelectionResult::Error(error) => {
                         log::error!("Found selection error: {error}")
                     },
+                    GenericSelectionResult::AllChannelsClosed(_) => break 'outer,
                     GenericSelectionResult::MessageReceived(id, msg) => {
                         if id == revoker_id {
                             let CoreResourceMsg::RevokeTokenForFile(revocation_request) = msg
@@ -333,6 +342,7 @@ impl ResourceChannelManager {
                 }
             }
         }
+        log::info!("Resource thread terminated");
     }
 
     fn process_report(
@@ -384,18 +394,21 @@ impl ResourceChannelManager {
         cancellation_listener
     }
 
-    fn send_cookie_response(&self, store_id: CookieStoreId, data: CookieData) {
-        let Some(sender) = self.cookie_listeners.get(&store_id) else {
-            warn!(
-                "Async cookie request made for store id that is non-existent {:?}",
-                store_id
-            );
-            return;
-        };
-        let res = sender.send(CookieAsyncResponse { data });
-        if res.is_err() {
-            warn!("Unable to send cookie response to script thread");
-        }
+    fn backpressure_sender(&self, request_id: RequestId) -> Option<&watch::Sender<u64>> {
+        self.backpressure_channels.get(&request_id)
+    }
+
+    fn create_backpressure_channel(
+        &mut self,
+        request_id: RequestId,
+        initial: u64,
+    ) -> watch::Receiver<u64> {
+        self.backpressure_channels
+            .retain(|_, sender| !sender.is_closed());
+
+        let (sender, receiver) = watch::channel(initial);
+        self.backpressure_channels.insert(request_id, sender);
+        receiver
     }
 
     /// Returns false if the thread should exit.
@@ -410,12 +423,24 @@ impl ResourceChannelManager {
                 FetchChannels::ResponseMsg(sender) => {
                     let cancellation_listener =
                         self.get_or_create_cancellation_listener(request_builder.id);
+                    let backpressure_listener = match request_builder.backpressure_mode {
+                        BackpressureMode::Disabled => None,
+                        BackpressureMode::Controlled { initial_bytes } => Some(
+                            self.create_backpressure_channel(request_builder.id, initial_bytes),
+                        ),
+                    };
+                    let target = ChannelFetchTaskTarget {
+                        sender,
+                        expect_backpressure: backpressure_listener.is_some(),
+                    };
+
                     self.resource_manager.fetch(
                         request_builder,
                         None,
-                        sender,
+                        target,
                         http_state,
                         cancellation_listener,
+                        backpressure_listener,
                         protocols,
                     );
                 },
@@ -441,6 +466,7 @@ impl ResourceChannelManager {
                     DiscardFetch,
                     http_state,
                     Arc::new(Default::default()),
+                    None,
                     protocols,
                 ),
             },
@@ -452,11 +478,20 @@ impl ResourceChannelManager {
                     cancellation_listener.cancel();
                 }
             },
+            CoreResourceMsg::SetResponseBackpressure(request_id, num_bytes) => {
+                if let Some(sender) = self.backpressure_sender(request_id) {
+                    let _ = sender.send(num_bytes);
+                }
+            },
             CoreResourceMsg::DeleteCookiesForSites(sites, sender) => {
                 http_state
                     .cookie_jar
                     .write()
                     .delete_cookies_for_sites(&sites);
+                let _ = sender.send(());
+            },
+            CoreResourceMsg::DeleteSessionCookies(sender) => {
+                http_state.cookie_jar.write().clear_session_cookies();
                 let _ = sender.send(());
             },
             CoreResourceMsg::DeleteCookies(request, sender) => {
@@ -476,22 +511,27 @@ impl ResourceChannelManager {
                     .delete_cookie_with_name(&request, name);
                 return true;
             },
-            CoreResourceMsg::DeleteCookieAsync(cookie_store_id, url, name) => {
-                http_state
-                    .cookie_jar
-                    .write()
-                    .delete_cookie_with_name(&url, name);
-                self.send_cookie_response(cookie_store_id, CookieData::Delete(Ok(())));
-            },
             CoreResourceMsg::FetchRedirect(request_builder, res_init, sender) => {
                 let cancellation_listener =
                     self.get_or_create_cancellation_listener(request_builder.id);
+                let backpressure_listener = match request_builder.backpressure_mode {
+                    BackpressureMode::Disabled => None,
+                    BackpressureMode::Controlled { initial_bytes } => {
+                        Some(self.create_backpressure_channel(request_builder.id, initial_bytes))
+                    },
+                };
+                let target = ChannelFetchTaskTarget {
+                    sender,
+                    expect_backpressure: backpressure_listener.is_some(),
+                };
+
                 self.resource_manager.fetch(
                     request_builder,
                     Some(res_init),
-                    sender,
+                    target,
                     http_state,
                     cancellation_listener,
+                    backpressure_listener,
                     protocols,
                 )
             },
@@ -523,14 +563,15 @@ impl ResourceChannelManager {
                     source,
                     http_state,
                 );
-                self.send_cookie_response(cookie_store_id, CookieData::Set(Ok(())));
+                http_state
+                    .cookie_jar
+                    .read()
+                    .send_response(cookie_store_id, CookieData::Set(Ok(())));
             },
             CoreResourceMsg::GetCookieStringForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
-                consumer
-                    .send(cookie_jar.cookies_for_url(&url, source))
-                    .unwrap();
+                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source));
             },
             CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -539,7 +580,7 @@ impl ResourceChannelManager {
                     .cookies_data_for_url(&url, source)
                     .map(Serde)
                     .collect();
-                consumer.send(cookies).unwrap();
+                consumer.send_or_ignore(cookies);
             },
             CoreResourceMsg::GetCookieDataForUrlAsync(cookie_store_id, url, name) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -549,7 +590,7 @@ impl ResourceChannelManager {
                     .into_iter()
                     .map(Serde)
                     .next();
-                self.send_cookie_response(cookie_store_id, CookieData::Get(cookie));
+                cookie_jar.send_response(cookie_store_id, CookieData::Get(cookie));
             },
             CoreResourceMsg::GetAllCookieDataForUrlAsync(cookie_store_id, url, name) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -559,19 +600,19 @@ impl ResourceChannelManager {
                     .into_iter()
                     .map(Serde)
                     .collect();
-                self.send_cookie_response(cookie_store_id, CookieData::GetAll(cookies));
+                cookie_jar.send_response(cookie_store_id, CookieData::GetAll(cookies));
             },
             CoreResourceMsg::EmbedderGetCookiesForUrl(operation_id, url, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
                 let cookies: Vec<Cookie<'static>> =
                     cookie_jar.cookies_data_for_url(&url, source).collect();
-                http_state
-                    .embedder_proxy
-                    .send(NetToEmbedderMsg::EmbedderGetCookiesForUrlResponse(
+                http_state.embedder_proxy.send(
+                    NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(
                         operation_id,
                         cookies,
-                    ));
+                    ),
+                );
             },
             CoreResourceMsg::EmbedderSetCookieForUrl(operation_id, url, cookie, source) => {
                 self.resource_manager.set_cookie_for_url(
@@ -582,16 +623,37 @@ impl ResourceChannelManager {
                 );
                 http_state
                     .embedder_proxy
-                    .send(NetToEmbedderMsg::EmbedderSetCookieForUrlResponse(
+                    .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
                         operation_id,
                     ));
             },
-            CoreResourceMsg::NewCookieListener(cookie_store_id, callback, _url) => {
-                // TODO: Use the URL for setting up the actual monitoring
-                self.cookie_listeners.insert(cookie_store_id, callback);
+            CoreResourceMsg::EmbedderClearCookies(operation_id) => {
+                http_state.cookie_jar.write().clear_storage(None);
+                http_state
+                    .embedder_proxy
+                    .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
+                        operation_id,
+                    ));
+            },
+            CoreResourceMsg::EmbedderClearSessionCookies(operation_id) => {
+                http_state.cookie_jar.write().clear_session_cookies();
+                http_state
+                    .embedder_proxy
+                    .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
+                        operation_id,
+                    ));
+            },
+            CoreResourceMsg::NewCookieListener(cookie_store_id, callback, url) => {
+                http_state
+                    .cookie_jar
+                    .write()
+                    .add_listener(cookie_store_id, url, callback);
             },
             CoreResourceMsg::RemoveCookieListener(cookie_store_id) => {
-                self.cookie_listeners.remove(&cookie_store_id);
+                http_state
+                    .cookie_jar
+                    .write()
+                    .remove_listener(cookie_store_id);
             },
             CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
                 self.resource_manager
@@ -601,13 +663,11 @@ impl ResourceChannelManager {
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_all_expired_cookies();
-                let _ = sender.send(cookie_jar.cookie_site_descriptors());
+                sender.send_or_ignore(cookie_jar.cookie_site_descriptors());
             },
             CoreResourceMsg::GetHistoryState(history_state_id, consumer) => {
                 let history_states = http_state.history_states.read();
-                consumer
-                    .send(history_states.get(&history_state_id).cloned())
-                    .unwrap();
+                consumer.send_or_ignore(history_states.get(&history_state_id).cloned());
             },
             CoreResourceMsg::SetHistoryState(history_state_id, structured_data) => {
                 let mut history_states = http_state.history_states.write();
@@ -620,18 +680,15 @@ impl ResourceChannelManager {
                 }
             },
             CoreResourceMsg::GetCacheEntries(sender) => {
-                let _ = sender.send(http_state.http_cache.cache_entry_descriptors());
+                sender.send_or_ignore(http_state.http_cache.cache_entry_descriptors());
             },
             CoreResourceMsg::ClearCache(sender) => {
                 http_state.http_cache.clear();
                 if let Some(sender) = sender {
-                    let _ = sender.send(());
+                    sender.send_or_ignore(());
                 }
             },
             CoreResourceMsg::ToFileManager(msg) => self.resource_manager.filemanager.handle(msg),
-            CoreResourceMsg::StorePreloadedResponse(preload_id, response) => self
-                .resource_manager
-                .handle_preloaded_response(preload_id, response),
             CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(pipeline_id, sender) => {
                 let total = self
                     .resource_manager
@@ -645,20 +702,31 @@ impl ResourceChannelManager {
                             .sum()
                     })
                     .unwrap_or_default();
-                let _ = sender.send(total);
+                sender.send_or_ignore(total);
             },
             CoreResourceMsg::Exit(sender) => {
-                if let Some(ref config_dir) = self.config_dir {
-                    let auth_cache = http_state.auth_cache.read();
-                    servo_base::write_json_to_file(&*auth_cache, config_dir, "auth_cache.json");
-                    let jar = http_state.cookie_jar.read();
-                    servo_base::write_json_to_file(&*jar, config_dir, "cookie_jar.json");
-                    let hsts = http_state.hsts_list.read();
-                    servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
-                }
+                let auth_cache = http_state.auth_cache.read();
+                servo_base::write_json_to_file(
+                    &*auth_cache,
+                    &self.storage_directory,
+                    "auth_cache.json",
+                );
+                let jar = http_state.cookie_jar.read();
+                servo_base::write_json_to_file(&*jar, &self.storage_directory, "cookie_jar.json");
+                let hsts = http_state.hsts_list.read();
+                servo_base::write_json_to_file(&*hsts, &self.storage_directory, "hsts_list.json");
+
                 self.resource_manager.exit();
+
                 let _ = sender.send(());
                 return false;
+            },
+            CoreResourceMsg::StoreCacheToDisk(sender) => {
+                let http_state = http_state.clone();
+                spawn_task(async move {
+                    http_state.http_cache.drain_to_disk().await;
+                    let _ = sender.send(());
+                })
             },
             // Ignore these messages as they are only sent on very specific channels.
             CoreResourceMsg::CollectMemoryReport(_) |
@@ -669,7 +737,7 @@ impl ResourceChannelManager {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct AuthCacheEntry {
     pub user_name: String,
     pub password: String,
@@ -684,15 +752,21 @@ impl Default for AuthCache {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct AuthCache {
     pub version: u32,
     pub entries: HashMap<String, AuthCacheEntry>,
 }
 
+#[cfg(feature = "devtools")]
+type DevtoolsMessage = devtools_traits::DevtoolsControlMsg;
+
+#[cfg(not(feature = "devtools"))]
+type DevtoolsMessage = ();
+
 pub struct CoreResourceManager {
-    devtools_sender: Option<Sender<DevtoolsControlMsg>>,
-    sw_managers: HashMap<ImmutableOrigin, IpcSender<CustomResponseMediator>>,
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+    sw_managers: HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>,
     filemanager: FileManager,
     request_interceptor: RequestInterceptor,
     ca_certificates: CACertificates<'static>,
@@ -704,7 +778,7 @@ pub struct CoreResourceManager {
 
 impl CoreResourceManager {
     pub fn new(
-        devtools_sender: Option<Sender<DevtoolsControlMsg>>,
+        devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
         _profiler_chan: ProfilerChan,
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
         ca_certificates: CACertificates<'static>,
@@ -723,8 +797,23 @@ impl CoreResourceManager {
         }
     }
 
-    fn handle_preloaded_response(&self, preload_id: PreloadId, response: Response) {
-        let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
+    fn handle_preloaded_response(
+        preloaded_resources: SharedPreloadedResources,
+        preload_id: PreloadId,
+        response: Response,
+    ) {
+        // https://html.spec.whatwg.org/multipage/#preload
+        // Step 11.1. If bodyBytes is a byte sequence, then set response's body to bodyBytes as a body.
+        // Step 11.2. Otherwise, set response to a network error.
+        let response = response
+            .get_network_error()
+            .map(|_| {
+                Response::network_error(NetworkError::ResourceLoadError("Failed to preload".into()))
+            })
+            .unwrap_or(response);
+        let mut preloaded_resources = preloaded_resources.lock().unwrap();
+        // Step 11.5. If entry's on response available is null, then set entry's response to response;
+        // otherwise call entry's on response available given response.
         if let Some(entry) = preloaded_resources.get_mut(&preload_id) {
             entry.with_response(response);
         }
@@ -748,6 +837,7 @@ impl CoreResourceManager {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn fetch<Target: 'static + FetchTaskTarget + Send>(
         &self,
         request_builder: RequestBuilder,
@@ -755,9 +845,11 @@ impl CoreResourceManager {
         mut sender: Target,
         http_state: &Arc<HttpState>,
         cancellation_listener: Arc<CancellationListener>,
+        backpressure_listener: Option<BackpressureListener>,
         protocols: Arc<ProtocolRegistry>,
     ) {
         let http_state = http_state.clone();
+        #[cfg(feature = "devtools")]
         let devtools_chan = self.devtools_sender.clone();
         let filemanager = self.filemanager.clone();
         let request_interceptor = self.request_interceptor.clone();
@@ -779,7 +871,7 @@ impl CoreResourceManager {
             "blob" => {
                 if let Some(token) = request.current_url_with_blob_claim().token() {
                     (FileTokenCheck::Required(token.token), Some(token.file_id))
-                } else if let Ok((id, _)) = parse_blob_url(&url) {
+                } else if let Ok(id) = parse_blob_url(&url) {
                     // See https://github.com/servo/servo/issues/25226
                     log::warn!(
                         "Failed to claim blob URL entry of valid blob URL before passing it to `net`. This causes race conditions."
@@ -810,17 +902,18 @@ impl CoreResourceManager {
             let context = FetchContext {
                 state: http_state,
                 user_agent: servo_config::pref!(user_agent),
+                #[cfg(feature = "devtools")]
                 devtools_chan,
                 filemanager,
                 file_token,
                 request_interceptor: Arc::new(TokioMutex::new(request_interceptor)),
                 cancellation_listener,
-                timing: ResourceFetchTiming::new(request.timing_type()).into(),
+                backpressure_listener,
                 protocols,
                 websocket_chan: None,
                 ca_certificates,
                 ignore_certificate_errors,
-                preloaded_resources,
+                preloaded_resources: preloaded_resources.clone(),
                 in_flight_keep_alive_records,
             };
 
@@ -828,12 +921,12 @@ impl CoreResourceManager {
                 Some(res_init) => {
                     let response = Response::from_init(res_init, timing_type);
 
-                    let mut fetch_params = FetchParams::new(request);
+                    let timing = ResourceFetchTiming::new(request.timing_type()).into();
+                    let mut fetch_params = FetchParams::new(request, timing);
                     let mut request_body_stream_closer =
                         AutoRequestBodyStreamCloser::new(fetch_params.request.body.as_ref());
                     let response = http_redirect_fetch(
                         &mut fetch_params,
-                        &mut CorsCache::default(),
                         response,
                         true,
                         &mut sender,
@@ -849,7 +942,11 @@ impl CoreResourceManager {
                     }
                 },
                 None => {
-                    fetch(request, &mut sender, &context).await;
+                    let preload_id = request.preload_id.clone();
+                    let response = fetch(request, &mut sender, &context).await;
+                    if let Some(preload_id) = preload_id {
+                        Self::handle_preloaded_response(preloaded_resources, preload_id, response);
+                    }
                 },
             };
 
@@ -866,13 +963,14 @@ impl CoreResourceManager {
     fn websocket_connect(
         &self,
         mut request: RequestBuilder,
-        event_sender: IpcSender<WebSocketNetworkEvent>,
+        event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
         action_receiver: CallbackSetter<WebSocketDomAction>,
         http_state: &Arc<HttpState>,
         cancellation_listener: Arc<CancellationListener>,
         protocols: Arc<ProtocolRegistry>,
     ) {
         let http_state = http_state.clone();
+        #[cfg(feature = "devtools")]
         let devtools_chan = self.devtools_sender.clone();
         let filemanager = self.filemanager.clone();
         let request_interceptor = self.request_interceptor.clone();
@@ -902,12 +1000,13 @@ impl CoreResourceManager {
                     let context = FetchContext {
                         state: http_state,
                         user_agent: servo_config::pref!(user_agent),
+                        #[cfg(feature = "devtools")]
                         devtools_chan,
                         filemanager,
                         file_token: FileTokenCheck::NotRequired,
                         request_interceptor: Arc::new(TokioMutex::new(request_interceptor)),
                         cancellation_listener,
-                        timing: ResourceFetchTiming::new(request.timing_type()).into(),
+                        backpressure_listener: Default::default(),
                         protocols: protocols.clone(),
                         websocket_chan: Some(Arc::new(Mutex::new(WebSocketChannel::new(
                             event_sender.clone(),

@@ -5,15 +5,16 @@
 //! Liberally derived from the [Firefox JS implementation](http://mxr.mozilla.org/mozilla-central/source/toolkit/devtools/server/actors/webconsole.js).
 //! Handles interaction with the remote web console on network events (HTTP requests, responses) in Servo.
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
 use atomic_refcell::AtomicRefCell;
 use base64::engine::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{Local, LocalResult, TimeZone};
 use devtools_traits::{HttpRequest, HttpResponse};
 use headers::{ContentLength, HeaderMapExt};
 use http::HeaderMap;
+use jiff::ZonedDateTime;
 use malloc_size_of_derive::MallocSizeOf;
 use net::cookie::ServoCookie;
 use net_traits::fetch::headers::extract_mime_type_as_dataurl_mime;
@@ -23,10 +24,9 @@ use serde_json::{Map, Value};
 use servo_url::ServoUrl;
 
 use crate::StreamId;
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry};
+use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry, new_actor_name};
 use crate::actors::browsing_context::BrowsingContextActor;
 use crate::actors::long_string::LongStringActor;
-use crate::actors::watcher::WatcherActor;
 use crate::network_handler::Cause;
 use crate::protocol::ClientRequest;
 
@@ -37,7 +37,7 @@ pub(crate) struct NetworkEventActor {
     resource_id: u64,
     response: AtomicRefCell<Option<NetworkEventResponse>>,
     security_info: AtomicRefCell<TlsSecurityInfo>,
-    pub watcher_name: String,
+    pub browsing_context_name: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -148,6 +148,12 @@ struct ResponseFields {
     response_start_available: bool,
     status: String,
     status_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transferred_size: Option<u64>,
+    content_size: usize,
+    truncated: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -187,6 +193,7 @@ struct ResponseContent {
     text: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     transferred_size: Option<u64>,
+    truncated: bool,
 }
 
 #[derive(Clone, Serialize, MallocSizeOf)]
@@ -293,9 +300,18 @@ impl From<&TlsSecurityInfo> for SecurityInfo {
         Self {
             state: info.state.to_string(),
             weakness_reasons: info.weakness_reasons.clone(),
-            protocol_version: info.protocol_version.clone(),
-            cipher_suite: info.cipher_suite.clone(),
-            kea_group_name: info.kea_group_name.clone(),
+            protocol_version: info
+                .protocol_version
+                .as_ref()
+                .map(|protocol_version| format!("{protocol_version:?}")),
+            cipher_suite: info
+                .cipher_suite
+                .as_ref()
+                .map(|cipher_suite| format!("{cipher_suite:?}")),
+            kea_group_name: info
+                .kea_group_name
+                .as_ref()
+                .map(|group_name| format!("{group_name:?}")),
             signature_scheme_name: info.signature_scheme_name.clone(),
             alpn_protocol: info.alpn_protocol.clone(),
             certificate_transparency: info
@@ -352,8 +368,8 @@ struct HeaderWrapper {
 }
 
 impl Actor for NetworkEventActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
     }
 
     fn handle_message(
@@ -373,7 +389,7 @@ impl Actor for NetworkEventActor {
                 let raw_headers = get_raw_headers(&headers);
 
                 let msg = GetRequestHeadersReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     headers,
                     header_size: raw_headers.len(),
                     raw_headers,
@@ -386,7 +402,7 @@ impl Actor for NetworkEventActor {
                 let request = request.as_ref().ok_or(ActorError::Internal)?;
 
                 let msg = GetCookiesReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     cookies: get_cookies_from_headers(
                         &request.request.headers,
                         &request.request.url,
@@ -401,8 +417,8 @@ impl Actor for NetworkEventActor {
                 let request = request.as_ref().ok_or(ActorError::Internal)?;
 
                 let msg = GetRequestPostDataReply {
-                    from: self.name(),
-                    post_data: request.request.body.as_ref().map(|b| b.0.clone()),
+                    from: self.name().into(),
+                    post_data: request.request.body.as_ref().map(|b| b.to_vec()),
                     post_data_discarded: request.request.body.is_none(),
                 };
                 client_request.reply_final(&msg)?
@@ -421,7 +437,7 @@ impl Actor for NetworkEventActor {
                 let raw_headers = get_raw_headers(&list);
 
                 let msg = GetResponseHeadersReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     headers: list,
                     header_size: raw_headers.len(),
                     raw_headers,
@@ -436,7 +452,7 @@ impl Actor for NetworkEventActor {
                 let response = response.as_ref().ok_or(ActorError::Internal)?;
 
                 let msg = GetCookiesReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     cookies: get_cookies_from_headers(
                         response
                             .response
@@ -467,34 +483,33 @@ impl Actor for NetworkEventActor {
                 let content = response.response.body.as_ref().map(|body| {
                     let (encoding, text) = if mime_type.is_some() {
                         // Queue a LongStringActor for this body
-                        let body_string = String::from_utf8_lossy(body).to_string();
-                        let long_string_name = LongStringActor::register(registry, body_string);
-                        let value = registry
-                            .find::<LongStringActor>(&long_string_name)
-                            .long_string_obj();
+                        let body_string = String::from_utf8_lossy(&body.data).to_string();
+                        let long_string_actor = LongStringActor::register(registry, body_string);
+                        let value = long_string_actor.long_string_obj();
                         (None, serde_json::to_value(value).unwrap())
                     } else {
-                        let b64 = STANDARD.encode(&body.0);
+                        let b64 = STANDARD.encode(&body.data);
                         (Some("base64".into()), serde_json::to_value(b64).unwrap())
                     };
                     let is_content_encoded = encoding.is_some();
 
                     ResponseContent {
-                        body_size: body.len(),
-                        content_charset: "".into(),
-                        decoded_body_size: body.len(),
+                        body_size: body.data.len(),
+                        content_charset: String::new(),
+                        decoded_body_size: body.content_size,
                         encoding,
                         headers_size: raw_headers.len(),
                         is_content_encoded,
                         mime_type,
-                        size: body.len(),
+                        size: body.content_size,
                         text,
                         transferred_size,
+                        truncated: body.truncated,
                     }
                 });
 
                 let msg = GetResponseContentReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     content,
                     content_discarded: response.response.body.is_none(),
                 };
@@ -510,7 +525,7 @@ impl Actor for NetworkEventActor {
                 let total_time = timings.total();
 
                 let msg = GetEventTimingsReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     offsets,
                     server_timings: vec![],
                     timings,
@@ -523,7 +538,7 @@ impl Actor for NetworkEventActor {
                 let security_info = &*self.security_info.borrow();
 
                 let msg = GetSecurityInfoReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     security_info: security_info.into(),
                 };
                 client_request.reply_final(&msg)?
@@ -536,16 +551,19 @@ impl Actor for NetworkEventActor {
 }
 
 impl NetworkEventActor {
-    pub fn register(registry: &ActorRegistry, resource_id: u64, watcher_name: String) -> String {
-        let name = registry.new_name::<Self>();
+    pub fn register(
+        registry: &ActorRegistry,
+        resource_id: u64,
+        browsing_context_name: String,
+    ) -> Arc<Self> {
+        let name = new_actor_name::<Self>();
         let actor = NetworkEventActor {
-            name: name.clone(),
+            name,
             resource_id,
-            watcher_name,
+            browsing_context_name,
             ..Default::default()
         };
-        registry.register::<Self>(actor);
-        name
+        registry.register::<Self>(actor)
     }
 
     pub fn add_request(&self, request: HttpRequest) {
@@ -609,12 +627,29 @@ impl NetworkEventActor {
                 .response
                 .body
                 .as_ref()
-                .is_some_and(|body| !body.is_empty()),
+                .is_some_and(|body| !body.data.is_empty()),
             response_cookies_available: cookies.is_some(),
             response_headers_available: headers.is_some(),
             response_start_available: true,
             status: status.code().to_string(),
             status_text: String::from_utf8_lossy(status.message()).to_string(),
+            mime_type: headers
+                .and_then(extract_mime_type_as_dataurl_mime)
+                .map(|url| url.to_string()),
+            transferred_size: headers
+                .and_then(|header| header.typed_get::<ContentLength>())
+                .map(|content_length_header| content_length_header.0),
+            content_size: response
+                .response
+                .body
+                .as_ref()
+                .map(|body| body.content_size)
+                .unwrap_or(0),
+            truncated: response
+                .response
+                .body
+                .as_ref()
+                .is_some_and(|body| body.truncated),
         })
     }
 
@@ -628,9 +663,8 @@ impl NetworkEventActor {
     }
 
     pub fn resource_updates(&self, registry: &ActorRegistry) -> NetworkEventResource {
-        let watcher_actor = registry.find::<WatcherActor>(&self.watcher_name);
         let browsing_context_actor =
-            registry.find::<BrowsingContextActor>(&watcher_actor.browsing_context_name);
+            registry.find::<BrowsingContextActor>(&self.browsing_context_name);
 
         NetworkEventResource {
             resource_id: self.resource_id,
@@ -694,24 +728,20 @@ impl ActorEncode<NetworkEventMsg> for NetworkEventActor {
         let request = self.request.borrow();
         let request = &request.as_ref().expect("There should be a request").request;
 
-        let started_datetime_rfc3339 = match Local.timestamp_millis_opt(
-            request
-                .started_date_time
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64,
-        ) {
-            LocalResult::None => "".to_owned(),
-            LocalResult::Single(date_time) => date_time.to_rfc3339(),
-            LocalResult::Ambiguous(date_time, _) => date_time.to_rfc3339(),
-        };
+        let started_datetime_rfc3339 = ZonedDateTime::try_from(request.started_date_time)
+            .map(|date_time| {
+                date_time
+                    .timestamp()
+                    .display_with_offset(date_time.offset())
+                    .to_string()
+            })
+            .unwrap_or_default();
 
-        let watcher_actor = registry.find::<WatcherActor>(&self.watcher_name);
         let browsing_context_actor =
-            registry.find::<BrowsingContextActor>(&watcher_actor.browsing_context_name);
+            registry.find::<BrowsingContextActor>(&self.browsing_context_name);
 
         NetworkEventMsg {
-            actor: self.name(),
+            actor: self.name().into(),
             browsing_context_id: browsing_context_actor.browsing_context_id.value(),
             cause: Cause {
                 type_: request.destination.as_str().to_string(),

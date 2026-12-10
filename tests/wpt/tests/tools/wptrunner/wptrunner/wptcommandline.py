@@ -3,7 +3,6 @@
 import argparse
 import os
 import sys
-from collections import OrderedDict
 from shutil import which
 from datetime import timedelta
 from typing import Mapping, Optional
@@ -168,6 +167,12 @@ scheme host and port.""")
                                       help="Enable tests that require WebTransport over HTTP/3 server (default: false)")
     test_selection_group.add_argument("--no-enable-webtransport-h3", action="store_false", dest="enable_webtransport_h3",
                                       help="Do not enable WebTransport tests on experimental channels")
+    test_selection_group.add_argument("--enable-websocket-h3", action="store_true",
+                                      default=None,
+                                      help="Enable the WebSocket over HTTP/3 server (default: false)")
+    test_selection_group.add_argument("--no-enable-websocket-h3", action="store_false",
+                                      dest="enable_websocket_h3",
+                                      help="Disable the WebSocket over HTTP/3 server")
     test_selection_group.add_argument("--enable-dns",
                                       action="store_true",
                                       default=None,
@@ -348,12 +353,15 @@ scheme host and port.""")
                              help="With --reftest-internal, when to take a screenshot")
     gecko_group.add_argument("--chaos", dest="chaos_mode_flags", nargs="?", const=0xFFFFFFFF, type=lambda x: int(x, 16),
                              help="Enable chaos mode with the specified feature flag "
-                             "(see http://searchfox.org/mozilla-central/source/mfbt/ChaosMode.h for "
+                             "(see http://searchfox.org/firefox-main/source/mfbt/ChaosMode.h for "
                              "details). If no value is supplied, all features are activated")
 
     gecko_view_group = parser.add_argument_group("GeckoView-specific")
     gecko_view_group.add_argument("--setenv", dest="env", action="append", default=[],
                                   help="Set target environment variable, like FOO=BAR")
+    gecko_view_group.add_argument("--enable-isolated-process", dest="isolated_process",
+                                  action="store_true", default=False,
+                                  help="Enable content service isolated process.")
 
     servo_group = parser.add_argument_group("Servo-specific")
     servo_group.add_argument("--user-stylesheet",
@@ -526,7 +534,7 @@ def get_test_paths(config: Mapping[str, config.ConfigDict],
                    metadata_path_override: Optional[str] = None,
                    manifest_path_override: Optional[str] = None) -> TestPaths:
     # Set up test_paths
-    test_paths = OrderedDict()
+    test_paths = {}
 
     for section in config.keys():
         if section.startswith("manifest:"):

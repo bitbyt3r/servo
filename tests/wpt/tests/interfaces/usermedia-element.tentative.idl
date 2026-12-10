@@ -1,16 +1,18 @@
+dictionary HTMLMediaStreamConstraints {
+  MediaTrackConstraintSet video;
+  MediaTrackConstraintSet audio;
+};
+
 [Exposed=Window]
 interface HTMLUserMediaElement : HTMLElement {
   [HTMLConstructor] constructor();
 
-  [CEReactions] attribute DOMString type;
   attribute EventHandler onstream;
-
-  static boolean isTypeSupported(DOMString type);
+  attribute EventHandler oncancel;
+  attribute EventHandler onerror;
 
   readonly attribute MediaStream? stream;
-  readonly attribute any error;
+  readonly attribute DOMException? error;
 
-  undefined setConstraints(optional MediaStreamConstraints constraints = {});
+  undefined setConstraints(optional HTMLMediaStreamConstraints constraints = {});
 };
-
-HTMLUserMediaElement includes InPagePermissionMixin;

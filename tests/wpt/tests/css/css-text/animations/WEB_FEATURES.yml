@@ -1,7 +1,4 @@
-features:
-- name: tab-size
-  files:
-  - tab-size-interpolation.html
-- name: letter-spacing
-  files:
-  - letter-spacing-*
+rules:
+- hyphenate-limit-lines-interpolation.html: [hyphenate-limit-lines]
+- tab-size-interpolation.html: [tab-size]
+- letter-spacing-*: [letter-spacing]

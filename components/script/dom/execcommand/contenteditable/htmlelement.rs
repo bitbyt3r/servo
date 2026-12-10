@@ -4,6 +4,7 @@
 
 use html5ever::local_name;
 use js::context::JSContext;
+use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::inheritance::Castable;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::properties::{LonghandId, PropertyDeclarationId, ShorthandId};
@@ -20,9 +21,9 @@ use crate::dom::execcommand::contenteditable::node::move_preserving_ranges;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
-use crate::dom::node::node::{Node, NodeTraits, ShadowIncluding};
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::node::{Node, NodeTraits};
 use crate::dom::text::Text;
-use crate::script_runtime::CanGc;
 
 impl HTMLElement {
     pub(crate) fn local_name(&self) -> &str {
@@ -41,7 +42,7 @@ impl HTMLElement {
                 return;
             };
             let document = element.owner_document();
-            let shared_lock = document.style_shared_lock();
+            let shared_lock = document.style_shared_author_lock();
             let read_lock = shared_lock.read();
             let style = declarations.read_with(&read_lock);
 
@@ -87,12 +88,12 @@ impl HTMLElement {
         let element = self.upcast::<Element>();
 
         // Step 2. If element is not editable, return the empty list.
-        if !node.is_editable() {
+        if !node.is_editable(cx) {
             return;
         }
         // Step 3. If element's specified command value for command is null,
         // return the empty list.
-        if element.specified_command_value(command).is_none() {
+        if element.specified_command_value(cx, command).is_none() {
             return;
         }
         // Step 4. If element is a simple modifiable element:
@@ -133,22 +134,22 @@ impl HTMLElement {
         // Otherwise, when you call `innerHTML`, it would generate a `style=""`, which is
         // not what the tests expect. They expect the whole attribute to be removed.
         if element.has_empty_style_attribute() {
-            element.remove_attribute_by_name(&local_name!("style"), CanGc::from_cx(cx));
+            element.remove_attribute_by_name(cx, &local_name!("style"));
         }
         // Step 8. If element is a font element:
         if self.is::<HTMLFontElement>() {
             match command {
                 // Step 8.1. If command is "foreColor", unset element's color attribute, if set.
                 CommandName::ForeColor => {
-                    element.remove_attribute_by_name(&local_name!("color"), CanGc::from_cx(cx));
+                    element.remove_attribute_by_name(cx, &local_name!("color"));
                 },
                 // Step 8.2. If command is "fontName", unset element's face attribute, if set.
                 CommandName::FontName => {
-                    element.remove_attribute_by_name(&local_name!("face"), CanGc::from_cx(cx));
+                    element.remove_attribute_by_name(cx, &local_name!("face"));
                 },
                 // Step 8.3. If command is "fontSize", unset element's size attribute, if set.
                 CommandName::FontSize => {
-                    element.remove_attribute_by_name(&local_name!("size"), CanGc::from_cx(cx));
+                    element.remove_attribute_by_name(cx, &local_name!("size"));
                 },
                 _ => {},
             }
@@ -158,11 +159,11 @@ impl HTMLElement {
         if self.is::<HTMLAnchorElement>() &&
             matches!(command, CommandName::CreateLink | CommandName::Unlink)
         {
-            element.remove_attribute_by_name(&local_name!("href"), CanGc::from_cx(cx));
+            element.remove_attribute_by_name(cx, &local_name!("href"));
         }
         // Step 10. If element's specified command value for command is null,
         // return the empty list.
-        if element.specified_command_value(command).is_none() {
+        if element.specified_command_value(cx, command).is_none() {
             return;
         }
         // Step 11. Set the tag name of element to "span",
@@ -173,24 +174,24 @@ impl HTMLElement {
     /// There is no specification for this implementation. Instead, it is
     /// reverse-engineered based on the WPT test
     /// /selection/contenteditable/initial-selection-on-focus.tentative.html
-    pub(crate) fn handle_focus_state_for_contenteditable(&self, can_gc: CanGc) {
+    pub(crate) fn handle_focus_state_for_contenteditable(&self, cx: &mut JSContext) {
         if !self.is_editing_host() {
             return;
         }
         let document = self.owner_document();
-        let Some(selection) = document.GetSelection(can_gc) else {
+        let Some(selection) = document.GetSelection(cx) else {
             return;
         };
         let range = self
             .upcast::<Element>()
-            .ensure_contenteditable_selection_range(&document, can_gc);
+            .ensure_contenteditable_selection_range(cx, &document);
         // If the current range is already associated with this contenteditable
         // element, then we shouldn't do anything. This is important when focus
         // is lost and regained, but selection was changed beforehand. In that
         // case, we should maintain the selection as it were, by not creating
         // a new range.
         if selection
-            .active_range()
+            .active_range(cx)
             .is_some_and(|active| active == range)
         {
             return;
@@ -206,12 +207,12 @@ impl HTMLElement {
                 // into account than simply "it has a non-whitespace" character.
                 // Therefore, we need to first check if it is not a whitespace
                 // node and only then can we find what the relevant character is.
-                if !text.is_whitespace_node() {
+                if !text.is_whitespace_node(cx) {
                     // A node with "white-space: pre" set must select its first
                     // character, regardless if that's a whitespace character or not.
                     let is_pre_formatted_text_node = child
                         .GetParentElement()
-                        .and_then(|parent| parent.style())
+                        .and_then(|parent| parent.style(cx))
                         .is_some_and(|style| {
                             style.get_inherited_text().white_space_collapse ==
                                 WhiteSpaceCollapse::Preserve
@@ -256,13 +257,13 @@ impl HTMLElement {
             }
             // We can only select block nodes as eligible nodes for the case of non-conenteditable
             // nodes
-            if child.is_block_node() {
+            if child.is_block_node(cx) {
                 previous_eligible_node = child.clone();
             }
             previous_node = child;
         }
-        range.set_start(&selected_node, selected_offset);
-        range.set_end(&selected_node, selected_offset);
-        selection.AddRange(&range);
+        let _ = range.SetStart(cx.no_gc(), &selected_node, selected_offset);
+        let _ = range.SetEnd(cx.no_gc(), &selected_node, selected_offset);
+        selection.AddRange(cx.no_gc(), &range);
     }
 }

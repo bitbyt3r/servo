@@ -17,6 +17,7 @@ use markup5ever::TokenizerResult;
 use script_bindings::script_runtime::temp_cx;
 use script_bindings::trace::CustomTraceable;
 use servo_url::ServoUrl;
+use smallvec::SmallVec;
 use style::attr::AttrValue;
 use style::context::QuirksMode as StyleContextQuirksMode;
 use xml5ever::LocalName;
@@ -36,7 +37,7 @@ use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::node::Node;
 use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::servoparser::{ParsingAlgorithm, Sink};
-use crate::dom::shadowroot::ShadowRoot;
+use crate::dom::shadowroot::shadowroot::ShadowRoot;
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -139,16 +140,16 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
 
     // The "is" value of an element is treated as if it was an attribute and it is serialized before all
     // other attributes. If the element already has an "is" attribute then the "is" value is ignored.
-    if !element.has_attribute(&LocalName::from("is")) {
-        if let Some(is_value) = element.get_is() {
-            let qualified_name = QualName::new(None, ns!(), LocalName::from("is"));
+    if !element.has_attribute(&LocalName::from("is")) &&
+        let Some(is_value) = element.get_is()
+    {
+        let qualified_name = QualName::new(None, ns!(), LocalName::from("is"));
 
-            attributes.push((qualified_name, AttrValue::String(is_value.to_string())));
-        }
+        attributes.push((qualified_name, AttrValue::String(is_value.to_string())));
     }
 
     // Collect all the "normal" attributes
-    attributes.extend(element.attrs().iter().map(|attr| {
+    attributes.extend(element.attrs().borrow().iter().map(|attr| {
         let qname = QualName::new(None, attr.namespace().clone(), attr.local_name().clone());
         let value = attr.value().clone();
         (qname, value)
@@ -177,12 +178,6 @@ struct SerializationIterator {
 
     /// List of shadow root objects that should be serialized
     shadow_roots: Vec<DomRoot<ShadowRoot>>,
-}
-
-enum SerializationChildrenIterator<C, S> {
-    None,
-    Children(C),
-    ShadowContents(S),
 }
 
 impl SerializationIterator {
@@ -338,7 +333,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
                 // Shadow roots are serialized as template elements with a fixed set of
                 // attributes. Because these template elements don't actually exist in the DOM
                 // we have to make up a vector of attributes ourselves.
-                let mut attributes = vec![];
+                let mut attributes: SmallVec<[(QualName, &str); 4]> = SmallVec::new();
                 let mut push_attribute = |name, value| {
                     let qualified_name = QualName::new(None, ns!(), LocalName::from(name));
                     attributes.push((qualified_name, value))

@@ -5,11 +5,12 @@
 use std::fmt;
 
 use dom_struct::dom_struct;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::TrustedScriptURLBinding::TrustedScriptURLMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptURLOrUSVString;
 use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object_with_cx};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
@@ -22,14 +23,14 @@ use crate::dom::trustedtypes::trustedtypepolicyfactory::{
 pub struct TrustedScriptURL {
     reflector_: Reflector,
 
-    data: DOMString,
+    data: TracedDOMString,
 }
 
 impl TrustedScriptURL {
     fn new_inherited(data: DOMString) -> Self {
         Self {
             reflector_: Reflector::new(),
-            data,
+            data: data.traced(),
         }
     }
 
@@ -38,7 +39,7 @@ impl TrustedScriptURL {
         data: DOMString,
         global: &GlobalScope,
     ) -> DomRoot<Self> {
-        reflect_dom_object_with_cx(Box::new(Self::new_inherited(data)), global, cx)
+        reflect_dom_object(cx, Box::new(Self::new_inherited(data)), global)
     }
 
     pub(crate) fn get_trusted_type_compliant_string(
@@ -53,18 +54,18 @@ impl TrustedScriptURL {
                     cx,
                     TrustedType::TrustedScriptURL,
                     global,
-                    value.as_ref().into(),
+                    value.into(),
                     sink,
                     DEFAULT_SCRIPT_SINK_GROUP,
                 )
             },
             TrustedScriptURLOrUSVString::TrustedScriptURL(trusted_script_url) => {
-                Ok(trusted_script_url.data.clone())
+                Ok(trusted_script_url.data.clone().root())
             },
         }
     }
 
-    pub(crate) fn data(&self) -> &DOMString {
+    pub(crate) fn data(&self) -> &TracedDOMString {
         &self.data
     }
 }
@@ -79,11 +80,11 @@ impl fmt::Display for TrustedScriptURL {
 impl TrustedScriptURLMethods<crate::DomTypeHolder> for TrustedScriptURL {
     /// <https://www.w3.org/TR/trusted-types/#trustedscripturl-stringification-behavior>
     fn Stringifier(&self) -> DOMString {
-        self.data.clone()
+        self.data.clone().root()
     }
 
     /// <https://www.w3.org/TR/trusted-types/#dom-trustedscripturl-tojson>
     fn ToJSON(&self) -> DOMString {
-        self.data.clone()
+        self.data.clone().root()
     }
 }

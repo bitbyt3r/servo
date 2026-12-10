@@ -2,35 +2,75 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use std::ptr;
-use std::rc::Rc;
-
 use dom_struct::dom_struct;
-use js::jsapi::{Heap, IsPromiseObject, JSObject};
+use js::context::JSContext;
+use js::jsapi::{Heap, JSObject};
 use js::jsval::{JSVal, UndefinedValue};
-use js::rust::{Handle as SafeHandle, HandleObject, HandleValue as SafeHandleValue, IntoHandle};
+use js::rust::{HandleObject, HandleValue as SafeHandleValue};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use script_bindings::root::rooted_heap_handle;
 
 use super::byteteeunderlyingsource::ByteTeeUnderlyingSource;
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::UnderlyingSourceBinding::UnderlyingSource as JsUnderlyingSource;
 use crate::dom::bindings::codegen::UnionTypes::ReadableStreamDefaultControllerOrReadableByteStreamController as Controller;
 use crate::dom::bindings::error::Error;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object_with_proto};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeUnderlyingSource;
 use crate::dom::stream::transformstream::TransformStream;
-use crate::script_runtime::CanGc;
+
+/// A variation of [UnderlyingSourceType] used for storing state within UnderlyingContainer.
+/// All variants have identical meanings to [UnderlyingSourceType].
+#[derive(JSTraceable)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+enum UnderlyingSource {
+    Memory(usize),
+    Blob(usize),
+    FetchResponse,
+    Js(JsUnderlyingSource, Heap<*mut JSObject>),
+    Tee(Dom<DefaultTeeUnderlyingSource>),
+    Transfer(Dom<MessagePort>),
+    Transform(Dom<TransformStream>, TracedPromise),
+    TeeByte(Dom<ByteTeeUnderlyingSource>),
+}
+
+impl UnderlyingSource {
+    /// Does the source have all data in memory?
+    fn in_memory(&self) -> bool {
+        matches!(self, UnderlyingSource::Memory(_))
+    }
+}
+
+impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
+    fn from(underlying_source_type: UnderlyingSourceType<'_>) -> Self {
+        match underlying_source_type {
+            UnderlyingSourceType::Memory(size) => UnderlyingSource::Memory(size),
+            UnderlyingSourceType::Blob(size) => UnderlyingSource::Blob(size),
+            UnderlyingSourceType::FetchResponse => UnderlyingSource::FetchResponse,
+            UnderlyingSourceType::Js(source) => {
+                UnderlyingSource::Js(source.clone(), Heap::default())
+            },
+            UnderlyingSourceType::Tee(source) => UnderlyingSource::Tee(Dom::from_ref(source)),
+            UnderlyingSourceType::Transfer(port) => UnderlyingSource::Transfer(Dom::from_ref(port)),
+            UnderlyingSourceType::Transform(stream, promise) => {
+                UnderlyingSource::Transform(Dom::from_ref(stream), promise.to_traced())
+            },
+            UnderlyingSourceType::TeeByte(source) => {
+                UnderlyingSource::TeeByte(Dom::from_ref(source))
+            },
+        }
+    }
+}
 
 /// <https://streams.spec.whatwg.org/#underlying-source-api>
 /// The `Js` variant corresponds to
 /// the JavaScript object representing the underlying source.
 /// The other variants are native sources in Rust.
-#[derive(JSTraceable)]
-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-pub(crate) enum UnderlyingSourceType {
+pub(crate) enum UnderlyingSourceType<'a> {
     /// Facilitate partial integration with sources
     /// that are currently read into memory.
     Memory(usize),
@@ -40,20 +80,20 @@ pub(crate) enum UnderlyingSourceType {
     FetchResponse,
     /// A struct representing a JS object as underlying source,
     /// and the actual JS object for use as `thisArg` in callbacks.
-    Js(JsUnderlyingSource, Heap<*mut JSObject>),
+    Js(&'a JsUnderlyingSource),
     /// Tee
-    Tee(Dom<DefaultTeeUnderlyingSource>),
+    Tee(&'a DefaultTeeUnderlyingSource),
     /// Transfer, with the port used in some of the algorithms.
-    Transfer(Dom<MessagePort>),
+    Transfer(&'a MessagePort),
     /// A struct representing a JS object as underlying source,
     /// and the actual JS object for use as `thisArg` in callbacks.
     /// This is used for the `TransformStream` API.
-    Transform(Dom<TransformStream>, Rc<Promise>),
-    // Tee Byte
-    TeeByte(Dom<ByteTeeUnderlyingSource>),
+    Transform(&'a TransformStream, &'a RootedPromise),
+    /// Tee Byte
+    TeeByte(&'a ByteTeeUnderlyingSource),
 }
 
-impl UnderlyingSourceType {
+impl UnderlyingSourceType<'_> {
     /// Is the source backed by a Rust native source?
     pub(crate) fn is_native(&self) -> bool {
         matches!(
@@ -64,11 +104,6 @@ impl UnderlyingSourceType {
                 UnderlyingSourceType::Transfer(_)
         )
     }
-
-    /// Does the source have all data in memory?
-    pub(crate) fn in_memory(&self) -> bool {
-        matches!(self, UnderlyingSourceType::Memory(_))
-    }
 }
 
 /// Wrapper around the underlying source.
@@ -76,104 +111,92 @@ impl UnderlyingSourceType {
 pub(crate) struct UnderlyingSourceContainer {
     reflector_: Reflector,
     #[ignore_malloc_size_of = "JsUnderlyingSource implemented in SM."]
-    underlying_source_type: UnderlyingSourceType,
+    underlying_source_type: UnderlyingSource,
 }
 
 impl UnderlyingSourceContainer {
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn new_inherited(underlying_source_type: UnderlyingSourceType) -> UnderlyingSourceContainer {
         UnderlyingSourceContainer {
             reflector_: Reflector::new(),
-            underlying_source_type,
+            underlying_source_type: underlying_source_type.into(),
         }
     }
 
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         underlying_source_type: UnderlyingSourceType,
-        can_gc: CanGc,
     ) -> DomRoot<UnderlyingSourceContainer> {
         // TODO: setting the underlying source dict as the prototype of the
         // `UnderlyingSourceContainer`, as it is later used as the "this" in Call_.
         // Is this a good idea?
-        reflect_dom_object_with_proto(
+        reflect_dom_object(
+            cx,
             Box::new(UnderlyingSourceContainer::new_inherited(
                 underlying_source_type,
             )),
             global,
-            None,
-            can_gc,
         )
     }
 
     /// Setting the JS object after the heap has settled down.
     pub(crate) fn set_underlying_source_this_object(&self, object: HandleObject) {
-        if let UnderlyingSourceType::Js(_source, this_obj) = &self.underlying_source_type {
+        if let UnderlyingSource::Js(_source, this_obj) = &self.underlying_source_type {
             this_obj.set(*object);
         }
     }
 
     /// <https://streams.spec.whatwg.org/#dom-underlyingsource-cancel>
-    #[expect(unsafe_code)]
     pub(crate) fn call_cancel_algorithm(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         global: &GlobalScope,
         reason: SafeHandleValue,
-    ) -> Option<Result<Rc<Promise>, Error>> {
+    ) -> Option<Result<RootedPromise, Error>> {
         match &self.underlying_source_type {
-            UnderlyingSourceType::Js(source, this_obj) => {
+            UnderlyingSource::Js(source, this_obj) => {
                 if let Some(algo) = &source.cancel {
-                    let result = unsafe {
-                        algo.Call_(
-                            &SafeHandle::from_raw(this_obj.handle()),
-                            Some(reason),
-                            ExceptionHandling::Rethrow,
-                            CanGc::from_cx(cx),
-                        )
-                    };
+                    let result = algo.Call_(
+                        cx,
+                        &rooted_heap_handle(self, |_| this_obj),
+                        Some(reason),
+                        ExceptionHandling::Rethrow,
+                    );
                     return Some(result);
                 }
                 None
             },
-            UnderlyingSourceType::Tee(tee_underlying_source) => {
+            UnderlyingSource::Tee(tee_underlying_source) => {
                 // Call the cancel algorithm for the appropriate branch.
                 tee_underlying_source.cancel_algorithm(cx, global, reason)
             },
-            UnderlyingSourceType::Transform(stream, _) => {
+            UnderlyingSource::Transform(stream, _) => {
                 // Return ! TransformStreamDefaultSourceCancelAlgorithm(stream, reason).
-                Some(stream.transform_stream_default_source_cancel(
-                    cx.into(),
-                    global,
-                    reason,
-                    CanGc::from_cx(cx),
-                ))
+                Some(stream.transform_stream_default_source_cancel(cx, global, reason))
             },
-            UnderlyingSourceType::Transfer(port) => {
+            UnderlyingSource::Transfer(port) => {
                 // Let cancelAlgorithm be the following steps, taking a reason argument:
                 // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable
 
                 // Let result be PackAndPostMessageHandlingError(port, "error", reason).
-                let result =
-                    port.pack_and_post_message_handling_error("error", reason, CanGc::from_cx(cx));
+                let result = port.pack_and_post_message_handling_error(cx, "error", reason);
 
                 // Disentangle port.
                 self.global().disentangle_port(cx, port);
 
-                let promise = Promise::new2(cx, &self.global());
+                let promise = Promise::new(cx, &self.global());
 
                 // If result is an abrupt completion,
                 if let Err(error) = result {
                     // Return a promise rejected with result.[[Value]].
-                    promise.reject_error(error, CanGc::from_cx(cx));
+                    promise.reject_error(cx, error);
                 } else {
                     // Otherwise, return a promise resolved with undefined.
-                    promise.resolve_native(&(), CanGc::from_cx(cx));
+                    promise.resolve_native(cx, &());
                 }
                 Some(Ok(promise))
             },
-            UnderlyingSourceType::TeeByte(tee_underlyin_source) => {
+            UnderlyingSource::TeeByte(tee_underlyin_source) => {
                 // Call the cancel algorithm for the appropriate branch.
                 tee_underlyin_source.cancel_algorithm(cx, reason)
             },
@@ -182,55 +205,49 @@ impl UnderlyingSourceContainer {
     }
 
     /// <https://streams.spec.whatwg.org/#dom-underlyingsource-pull>
-    #[expect(unsafe_code)]
     pub(crate) fn call_pull_algorithm(
         &self,
+        cx: &mut JSContext,
         controller: Controller,
-        can_gc: CanGc,
-    ) -> Option<Result<Rc<Promise>, Error>> {
+    ) -> Option<Result<RootedPromise, Error>> {
         match &self.underlying_source_type {
-            UnderlyingSourceType::Js(source, this_obj) => {
+            UnderlyingSource::Js(source, this_obj) => {
                 if let Some(algo) = &source.pull {
-                    let result = unsafe {
-                        algo.Call_(
-                            &SafeHandle::from_raw(this_obj.handle()),
-                            controller,
-                            ExceptionHandling::Rethrow,
-                            can_gc,
-                        )
-                    };
+                    let result = algo.Call_(
+                        cx,
+                        &rooted_heap_handle(self, |_| this_obj),
+                        controller,
+                        ExceptionHandling::Rethrow,
+                    );
                     return Some(result);
                 }
                 None
             },
-            UnderlyingSourceType::Tee(tee_underlying_source) => {
+            UnderlyingSource::Tee(tee_underlying_source) => {
                 // Call the pull algorithm for the appropriate branch.
-                Some(Ok(tee_underlying_source.pull_algorithm(can_gc)))
+                Some(Ok(tee_underlying_source.pull_algorithm(cx)))
             },
-            UnderlyingSourceType::Transfer(port) => {
+            UnderlyingSource::Transfer(port) => {
                 // Let pullAlgorithm be the following steps:
                 // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable
 
-                let cx = GlobalScope::get_cx();
-
                 // Perform ! PackAndPostMessage(port, "pull", undefined).
-                rooted!(in(*cx) let mut value = UndefinedValue());
-                port.pack_and_post_message("pull", value.handle(), can_gc)
+                rooted!(&in(cx) let mut value = UndefinedValue());
+                port.pack_and_post_message(cx, "pull", value.handle())
                     .expect("Sending pull should not fail.");
 
                 // Return a promise resolved with undefined.
-                let promise = Promise::new(&self.global(), can_gc);
-                promise.resolve_native(&(), can_gc);
+                let promise = Promise::new_resolved(cx, &self.global(), ());
                 Some(Ok(promise))
             },
-            UnderlyingSourceType::TeeByte(tee_underlyin_source) => {
+            UnderlyingSource::TeeByte(tee_underlyin_source) => {
                 // Call the pull algorithm for the appropriate branch.
-                Some(Ok(tee_underlyin_source.pull_algorithm(None, can_gc)))
+                Some(Ok(tee_underlyin_source.pull_algorithm(cx, None)))
             },
             // Note: other source type have no pull steps for now.
-            UnderlyingSourceType::Transform(stream, _) => {
+            UnderlyingSource::Transform(stream, _) => {
                 // Return ! TransformStreamDefaultSourcePullAlgorithm(stream).
-                Some(stream.transform_stream_default_source_pull(&self.global(), can_gc))
+                Some(stream.transform_stream_default_source_pull(cx, &self.global()))
             },
             _ => None,
         }
@@ -243,60 +260,42 @@ impl UnderlyingSourceContainer {
     /// and it is also how to spec deals with the situation.
     /// see "Let startPromise be a promise resolved with startResult."
     /// at <https://streams.spec.whatwg.org/#set-up-readable-stream-default-controller>
-    #[expect(unsafe_code)]
     pub(crate) fn call_start_algorithm(
         &self,
+        cx: &mut JSContext,
         controller: Controller,
-        can_gc: CanGc,
-    ) -> Option<Result<Rc<Promise>, Error>> {
+    ) -> Option<Result<RootedPromise, Error>> {
         match &self.underlying_source_type {
-            UnderlyingSourceType::Js(source, this_obj) => {
+            UnderlyingSource::Js(source, this_obj) => {
                 if let Some(start) = &source.start {
-                    let cx = GlobalScope::get_cx();
-                    rooted!(in(*cx) let mut result_object = ptr::null_mut::<JSObject>());
-                    rooted!(in(*cx) let mut result: JSVal);
-                    unsafe {
-                        if let Err(error) = start.Call_(
-                            &SafeHandle::from_raw(this_obj.handle()),
-                            controller,
-                            result.handle_mut(),
-                            ExceptionHandling::Rethrow,
-                            can_gc,
-                        ) {
-                            return Some(Err(error));
-                        }
+                    rooted!(&in(cx) let mut result: JSVal);
+                    if let Err(error) = start.Call_(
+                        cx,
+                        &rooted_heap_handle(self, |_| this_obj),
+                        controller,
+                        result.handle_mut(),
+                        ExceptionHandling::Rethrow,
+                    ) {
+                        return Some(Err(error));
                     }
-                    let is_promise = unsafe {
-                        if result.is_object() {
-                            result_object.set(result.to_object());
-                            IsPromiseObject(result_object.handle().into_handle())
-                        } else {
-                            false
-                        }
-                    };
-                    let promise = if is_promise {
-                        Promise::new_with_js_promise(result_object.handle(), cx)
-                    } else {
-                        let promise = Promise::new(&self.global(), can_gc);
-                        promise.resolve_native(&result.get(), can_gc);
-                        promise
-                    };
+                    let promise =
+                        Promise::resolve_or_wrap_promise(cx, result.handle(), &self.global());
                     return Some(Ok(promise));
                 }
                 None
             },
-            UnderlyingSourceType::Tee(_) => {
+            UnderlyingSource::Tee(_) => {
                 // Let startAlgorithm be an algorithm that returns undefined.
                 None
             },
-            UnderlyingSourceType::Transfer(_) => {
+            UnderlyingSource::Transfer(_) => {
                 // Let startAlgorithm be an algorithm that returns undefined.
                 // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable
                 None
             },
-            UnderlyingSourceType::Transform(_, start_promise) => {
+            UnderlyingSource::Transform(_, start_promise) => {
                 // Let startAlgorithm be an algorithm that returns startPromise.
-                Some(Ok(start_promise.clone()))
+                Some(Ok(start_promise.root(cx)))
             },
             _ => None,
         }
@@ -305,7 +304,7 @@ impl UnderlyingSourceContainer {
     /// <https://streams.spec.whatwg.org/#dom-underlyingsource-autoallocatechunksize>
     pub(crate) fn auto_allocate_chunk_size(&self) -> Option<u64> {
         match &self.underlying_source_type {
-            UnderlyingSourceType::Js(source, _) => source.autoAllocateChunkSize,
+            UnderlyingSource::Js(source, _) => source.autoAllocateChunkSize,
             _ => None,
         }
     }

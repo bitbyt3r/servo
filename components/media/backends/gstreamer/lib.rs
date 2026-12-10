@@ -13,6 +13,7 @@ mod media_stream_source;
 pub mod player;
 mod registry_scanner;
 mod render;
+pub use render::{PlayerVideoOutput, VideoOutput, set_video_output};
 mod source;
 pub mod webrtc;
 
@@ -24,13 +25,13 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::thread;
 use std::vec::Vec;
 
+use data_url::mime::Mime;
 use device_monitor::GStreamerDeviceMonitor;
 use gstreamer::prelude::*;
-use ipc_channel::ipc::IpcSender;
 use log::warn;
 use media_stream::GStreamerMediaStream;
-use mime::Mime;
 use registry_scanner::GSTREAMER_REGISTRY_SCANNER;
+use servo_base::generic_channel::GenericCallback;
 use servo_media::{Backend, BackendDeInit, BackendInit, MediaInstanceError, SupportsMediaType};
 use servo_media_audio::context::{AudioContext, AudioContextOptions};
 use servo_media_audio::decoder::AudioDecoder;
@@ -51,6 +52,35 @@ static BACKEND_BASE_TIME: LazyLock<gstreamer::ClockTime> =
     LazyLock::new(|| gstreamer::SystemClock::obtain().time());
 
 static BACKEND_THREAD: OnceLock<bool> = OnceLock::new();
+
+/// Whether media may play on the system's audio output (true, the default).
+/// A host that routes all page audio itself sets it false before the
+/// backend starts: then an element whose audio the page did not route
+/// through WebAudio, and a media stream played to an output, discard their
+/// audio in a `fakesink` that keeps the clock, and the backend opens no
+/// connection to the sound server.
+static SYSTEM_AUDIO_OUTPUT: AtomicBool = AtomicBool::new(true);
+
+/// Allow or forbid the system's audio output (see `SYSTEM_AUDIO_OUTPUT`).
+/// Call it before the backend is initialised.
+pub fn set_system_audio_output(allowed: bool) {
+    SYSTEM_AUDIO_OUTPUT.store(allowed, Ordering::Relaxed);
+}
+
+/// Whether media may play on the system's audio output.
+pub fn system_audio_output() -> bool {
+    SYSTEM_AUDIO_OUTPUT.load(Ordering::Relaxed)
+}
+
+/// The sink for audio that has nowhere to go when the system's output is
+/// forbidden: it discards every buffer, synced to the clock like a real
+/// audio sink, so the pipeline plays at speed. It provides no clock.
+pub(crate) fn discarding_audio_sink() -> Result<gstreamer::Element, glib::BoolError> {
+    gstreamer::ElementFactory::make("fakesink")
+        .property("sync", true)
+        .property("enable-last-sample", false)
+        .build()
+}
 
 pub type WeakMediaInstance = Weak<Mutex<dyn MediaInstance>>;
 pub type WeakMediaInstanceHashMap = HashMap<ClientContextId, Vec<(usize, WeakMediaInstance)>>;
@@ -88,6 +118,39 @@ impl GStreamerBackend {
                 thread::spawn(|| glib::MainLoop::new(None, false).run());
                 true
             });
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            // Remove the va plugins that have some issues on certain platforms.
+            // When the driver is fixed we will remove this.
+            let registry = gstreamer::Registry::get();
+            if let Some(plugin) = registry.find_plugin("va") {
+                registry.remove_plugin(&plugin);
+            }
+            if let Some(plugin) = registry.find_plugin("vaapi") {
+                registry.remove_plugin(&plugin);
+            }
+        }
+
+        // This is a workaround for a race condition in GStreamer. Real fix is
+        // in
+        // https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/12194
+        // . This will hold a connection to the server but it won't create
+        // streams. This happens during READY -> PAUSED.
+        // Not when the host forbids the system's output: nothing will use
+        // pulsesink then.
+        #[cfg(target_os = "linux")]
+        {
+            static PULSESINK_KEEPALIVE: std::sync::OnceLock<Option<gstreamer::Element>> =
+                std::sync::OnceLock::new();
+            if system_audio_output() {
+                PULSESINK_KEEPALIVE.get_or_init(|| {
+                    let sink = gstreamer::ElementFactory::make("pulsesink").build().ok()?;
+                    sink.set_state(gstreamer::State::Ready).ok()?;
+                    Some(sink)
+                });
+            }
         }
 
         let mut errors = vec![];
@@ -173,7 +236,7 @@ impl Backend for GStreamerBackend {
         &self,
         context_id: &ClientContextId,
         stream_type: StreamType,
-        sender: IpcSender<PlayerEvent>,
+        sender: GenericCallback<PlayerEvent>,
         renderer: Option<Arc<Mutex<dyn VideoFrameRenderer>>>,
         audio_renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
         gl_context: Box<dyn PlayerGLContext>,
@@ -256,13 +319,9 @@ impl Backend for GStreamerBackend {
 
     fn can_play_type(&self, media_type: &str) -> SupportsMediaType {
         if let Ok(mime) = media_type.parse::<Mime>() {
-            let mime_type = mime.type_().as_str().to_owned() + "/" + mime.subtype().as_str();
-            let codecs = match mime.get_param("codecs") {
-                Some(codecs) => codecs
-                    .as_str()
-                    .split(',')
-                    .map(|codec| codec.trim())
-                    .collect(),
+            let mime_type = format!("{}/{}", mime.type_, mime.subtype);
+            let codecs = match mime.get_parameter("codecs") {
+                Some(codecs) => codecs.split(',').map(|codec| codec.trim()).collect(),
                 None => vec![],
             };
 
@@ -308,7 +367,7 @@ impl AudioBackend for GStreamerBackend {
     fn make_decoder() -> Box<dyn AudioDecoder> {
         Box::new(audio_decoder::GStreamerAudioDecoder::new())
     }
-    fn make_sink() -> Result<Self::Sink, AudioSinkError> {
+    fn make_sink(_: &ClientContextId) -> Result<Self::Sink, AudioSinkError> {
         audio_sink::GStreamerAudioSink::new()
     }
 
@@ -323,13 +382,13 @@ impl AudioBackend for GStreamerBackend {
 }
 
 impl WebRtcBackend for GStreamerBackend {
-    type Controller = webrtc::GStreamerWebRtcController;
+    type Controller = ::webrtc::GenericWebRtcController;
 
     fn construct_webrtc_controller(
         signaller: Box<dyn WebRtcSignaller>,
-        thread: WebRtcController,
+        controller: WebRtcController,
     ) -> Self::Controller {
-        webrtc::construct(signaller, thread).expect("WebRTC creation failed")
+        ::webrtc::construct(signaller, controller).expect("WebRTC creation failed")
     }
 }
 

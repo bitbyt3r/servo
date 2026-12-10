@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use app_units::{Au, MAX_AU};
 use data_url::DataUrl;
 use embedder_traits::ViewportDetails;
@@ -9,46 +12,56 @@ use euclid::{Scale, Size2D};
 use layout_api::{IFrameSize, LayoutElement, LayoutImageDestination, LayoutNode, SVGElementData};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{Image, ImageOrMetadataAvailable, VectorImage};
+use net_traits::request::InternalRequest;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_url::ServoUrl;
 use style::Zero;
 use style::attr::AttrValue;
 use style::computed_values::object_fit::T as ObjectFit;
-use style::logical_geometry::{Direction, WritingMode};
-use style::properties::{ComputedValues, StyleBuilder};
-use style::rule_cache::RuleCacheConditions;
-use style::rule_tree::RuleCascadeFlags;
-use style::servo::url::ComputedUrl;
-use style::stylesheets::container_rule::ContainerSizeQuery;
+use style::logical_geometry::{LogicalAxis, WritingMode};
+use style::properties::ComputedValues;
+use style::url::ComputedUrl;
 use style::values::CSSFloat;
+use style::values::computed::Content;
 use style::values::computed::image::Image as ComputedImage;
-use style::values::computed::{Content, Context, ToComputedValue};
 use style::values::generics::counters::{GenericContentItem, GenericContentItems};
+use style::values::specified::length::LengthPercentage;
 use url::Url;
 use web_atoms::local_name;
 use webrender_api::ImageKey;
 
-use crate::cell::ArcRefCell;
+use crate::SharedStyle;
+use crate::containing_block::{ConstraintSpace, ContainingBlock};
 use crate::context::{LayoutContext, LayoutImageCacheResult};
 use crate::dom::NodeExt;
 use crate::fragment_tree::{
-    BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, IFrameFragment, ImageFragment,
+    BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
+    FragmentChildren, IFrameFragment, ImageFragment,
 };
-use crate::geom::{LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::geom::{LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::sizing::{
     ComputeInlineContentSizes, InlineContentSizesResult, LazySize, SizeConstraint,
 };
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle};
-use crate::{ConstraintSpace, ContainingBlock};
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct ReplacedContents {
-    pub kind: ReplacedContentKind,
-    natural_size: NaturalSizes,
     base_fragment_info: BaseFragmentInfo,
+    pub kind: ReplacedContentKind,
+    /// Whether or not this [`ReplacedContents`] is due to content replacement, i.e.
+    /// `content: <image>` in style.
+    pub is_content_replacement: bool,
+    /// Whether or not this replaced element is selected by the document selection.
+    #[conditional_malloc_size_of]
+    pub selected: Arc<AtomicBool>,
+    /// The style to use for selection overlays on top of this replaced content.
+    pub selected_style: SharedStyle,
+    /// The natural size of this replaced content.
+    natural_size: NaturalSizes,
 }
 
 /// The natural dimensions of a replaced element, including a height, width, and
@@ -128,11 +141,13 @@ pub(crate) struct ImageInfo {
     pub image: Option<Image>,
     pub showing_broken_image_icon: bool,
     pub url: Option<ServoUrl>,
+    pub load_time: Option<CrossProcessInstant>,
 }
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct VideoInfo {
     pub image_key: Option<ImageKey>,
+    pub poster_or_src_url: Option<ServoUrl>,
 }
 
 #[derive(Debug, MallocSizeOf)]
@@ -148,16 +163,23 @@ pub(crate) enum ReplacedContentKind {
     Audio,
 }
 
+impl ReplacedContentKind {
+    pub(crate) fn paints_selection_highlight(&self) -> bool {
+        !matches!(
+            self,
+            ReplacedContentKind::Audio |
+                ReplacedContentKind::IFrame(..) |
+                ReplacedContentKind::Canvas(..)
+        )
+    }
+}
+
 impl ReplacedContents {
     pub fn for_element(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
-        if let Some(ref data_attribute_string) = node.as_typeless_object_with_data_attribute() {
-            if let Some(url) = try_to_parse_image_data_url(data_attribute_string) {
-                return Self::from_image_url(
-                    node,
-                    context,
-                    &ComputedUrl::Valid(ServoArc::new(url)),
-                );
-            }
+        if let Some(ref data_attribute_string) = node.as_typeless_object_with_data_attribute() &&
+            let Some(url) = try_to_parse_image_data_url(data_attribute_string)
+        {
+            return Self::from_image_url(node, context, &ComputedUrl::Valid(ServoArc::new(url)));
         }
 
         let (kind, natural_size) = {
@@ -214,10 +236,15 @@ impl ReplacedContents {
                 .handle_animated_image(node.opaque(), image.clone());
         }
 
+        let paint_selection_highlight =
+            kind.paints_selection_highlight() && node.replaced_is_selected();
         Some(Self {
-            kind,
-            natural_size,
             base_fragment_info: node.into(),
+            kind,
+            is_content_replacement: false,
+            selected: Arc::new(AtomicBool::new(paint_selection_highlight)),
+            selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+            natural_size,
         })
     }
 
@@ -226,33 +253,20 @@ impl ReplacedContents {
         context: &LayoutContext,
         node: ServoLayoutNode<'_>,
     ) -> (ReplacedContentKind, NaturalSizes) {
-        let rule_cache_conditions = &mut RuleCacheConditions::default();
-
-        let parent_style = node.style(&context.style_context);
-        let style_builder = StyleBuilder::new(
-            context.style_context.stylist.device(),
-            Some(context.style_context.stylist),
-            Some(&parent_style),
-            None,
-            None,
-            false,
-        );
-
-        let to_computed_context = Context::new(
-            style_builder,
-            context.style_context.quirks_mode(),
-            rule_cache_conditions,
-            ContainerSizeQuery::none(),
-            RuleCascadeFlags::empty(),
-        );
-
         let attr_to_computed = |attr_val: &AttrValue| {
-            if let AttrValue::LengthPercentage(_, length_percentage) = attr_val {
-                length_percentage
-                    .to_computed_value(&to_computed_context)?
-                    .to_length()
-            } else {
-                None
+            // See <https://github.com/w3c/csswg-drafts/issues/14117>:
+            // > width and height only affect natural size if they're literal number-tokens,
+            // > or dimension-tokens for an absolute length unit
+            //
+            // Note that numbers have already been converted into a length with px units.
+            // The logic below avoids percentages, calc(), and non-absolute units.
+            // Also requires a non-negative amount.
+            match attr_val {
+                AttrValue::LengthPercentage(_, Some(LengthPercentage::Length(length))) => length
+                    .to_computed_pixel_length_without_context()
+                    .ok()
+                    .filter(|size| *size >= 0.),
+                _ => None,
             }
         };
         let width = svg_data.width.and_then(attr_to_computed);
@@ -260,14 +274,14 @@ impl ReplacedContents {
 
         let ratio = match (width, height) {
             (Some(width), Some(height)) if !width.is_zero() && !height.is_zero() => {
-                Some(width.px() / height.px())
+                Some(width / height)
             },
-            _ => svg_data.ratio_from_view_box(),
+            _ => svg_data.view_box_ratio,
         };
 
         let natural_size = NaturalSizes {
-            width: width.map(|w| Au::from_f32_px(w.px())),
-            height: height.map(|h| Au::from_f32_px(h.px())),
+            width: width.map(Au::from_f32_px),
+            height: height.map(Au::from_f32_px),
             ratio,
         };
 
@@ -292,6 +306,7 @@ impl ReplacedContents {
                     node.opaque(),
                     svg_source,
                     LayoutImageDestination::BoxTreeConstruction,
+                    InternalRequest::Yes,
                 )
                 .ok()
         });
@@ -307,7 +322,7 @@ impl ReplacedContents {
         (
             ReplacedContentKind::SVGElement {
                 vector_image,
-                has_viewbox: svg_data.view_box.is_some(),
+                has_viewbox: svg_data.view_box_ratio.is_some(),
             },
             natural_size,
         )
@@ -317,15 +332,16 @@ impl ReplacedContents {
         // If the `content` property is a single image URL, non-replaced boxes
         // and images get replaced with the given image.
         if let Content::Items(GenericContentItems { items, .. }) =
-            node.style(&context.style_context).clone_content()
+            node.style(&context.style_context).get_content() &&
+            let [GenericContentItem::Image(image)] = items.as_slice()
         {
-            if let [GenericContentItem::Image(image)] = items.as_slice() {
-                // Invalid images are treated as zero-sized.
-                return Some(
-                    Self::from_image(node, context, image)
-                        .unwrap_or_else(|| Self::zero_sized_invalid_image(node)),
-                );
-            }
+            // Invalid images are treated as zero-sized.
+            let mut replaced_contents = Self::from_image(node, context, image)
+                .unwrap_or_else(|| Self::zero_sized_invalid_image(node, context));
+
+            replaced_contents.is_content_replacement = true;
+            node.clear_fragments_and_dirty_fragment_caches_of_descendants();
+            return Some(replaced_contents);
         }
         None
     }
@@ -335,39 +351,44 @@ impl ReplacedContents {
         context: &LayoutContext,
         image_url: &ComputedUrl,
     ) -> Option<Self> {
-        if let ComputedUrl::Valid(image_url) = image_url {
-            let (image, width, height) = match context.image_resolver.get_or_request_image_or_meta(
-                node.opaque(),
-                image_url.clone().into(),
-                LayoutImageDestination::BoxTreeConstruction,
-            ) {
-                LayoutImageCacheResult::DataAvailable(img_or_meta) => match img_or_meta {
-                    ImageOrMetadataAvailable::ImageAvailable { image, .. } => {
-                        if let Image::Raster(image) = &image {
-                            context
-                                .image_resolver
-                                .handle_animated_image(node.opaque(), image.clone());
-                        }
-                        let metadata = image.metadata();
-                        (Some(image), metadata.width as f32, metadata.height as f32)
-                    },
-                    ImageOrMetadataAvailable::MetadataAvailable(metadata, _id) => {
-                        (None, metadata.width as f32, metadata.height as f32)
-                    },
+        let ComputedUrl::Valid(image_url) = image_url else {
+            return None;
+        };
+        let (image, width, height) = match context.image_resolver.get_or_request_image_or_meta(
+            node.opaque(),
+            image_url.clone().into(),
+            LayoutImageDestination::BoxTreeConstruction,
+            InternalRequest::No,
+        ) {
+            LayoutImageCacheResult::DataAvailable(img_or_meta) => match img_or_meta {
+                ImageOrMetadataAvailable::ImageAvailable { image, .. } => {
+                    if let Image::Raster(image) = &image {
+                        context
+                            .image_resolver
+                            .handle_animated_image(node.opaque(), image.clone());
+                    }
+                    let metadata = image.metadata();
+                    (Some(image), metadata.width as f32, metadata.height as f32)
                 },
-                LayoutImageCacheResult::Pending | LayoutImageCacheResult::LoadError => return None,
-            };
-            return Some(Self {
-                kind: ReplacedContentKind::Image(ImageInfo {
-                    image,
-                    showing_broken_image_icon: false,
-                    url: Some(image_url.clone().into()),
-                }),
-                natural_size: NaturalSizes::from_width_and_height(width, height),
-                base_fragment_info: node.into(),
-            });
-        }
-        None
+                ImageOrMetadataAvailable::MetadataAvailable(metadata, _id) => {
+                    (None, metadata.width as f32, metadata.height as f32)
+                },
+            },
+            LayoutImageCacheResult::Pending | LayoutImageCacheResult::LoadError => return None,
+        };
+        Some(Self {
+            base_fragment_info: node.into(),
+            kind: ReplacedContentKind::Image(ImageInfo {
+                load_time: image.as_ref().and_then(|image| image.load_time()),
+                image,
+                showing_broken_image_icon: false,
+                url: Some(image_url.clone().into()),
+            }),
+            is_content_replacement: false,
+            selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
+            selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+            natural_size: NaturalSizes::from_width_and_height(width, height),
+        })
     }
 
     pub fn from_image(
@@ -381,15 +402,22 @@ impl ReplacedContents {
         }
     }
 
-    pub(crate) fn zero_sized_invalid_image(node: ServoLayoutNode<'_>) -> Self {
+    pub(crate) fn zero_sized_invalid_image(
+        node: ServoLayoutNode<'_>,
+        context: &LayoutContext,
+    ) -> Self {
         Self {
+            base_fragment_info: node.into(),
             kind: ReplacedContentKind::Image(ImageInfo {
                 image: None,
                 showing_broken_image_icon: false,
                 url: None,
+                load_time: None,
             }),
+            is_content_replacement: false,
+            selected: Default::default(),
+            selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
             natural_size: NaturalSizes::from_width_and_height(0., 0.),
-            base_fragment_info: node.into(),
         }
     }
 
@@ -401,7 +429,7 @@ impl ReplacedContents {
     #[inline]
     fn content_size(
         &self,
-        axis: Direction,
+        axis: LogicalAxis,
         preferred_aspect_ratio: Option<AspectRatio>,
         get_size_in_opposite_axis: &dyn Fn() -> SizeConstraint,
         get_fallback_size: &dyn Fn() -> Au,
@@ -425,7 +453,7 @@ impl ReplacedContents {
         if let ReplacedContentKind::Image(ImageInfo {
             image: Some(Image::Raster(image)),
             showing_broken_image_icon: true,
-            url: _,
+            ..
         }) = &self.kind
         {
             let size = Size2D::new(
@@ -454,7 +482,7 @@ impl ReplacedContents {
                     PhysicalSize::new(size.width, candidate_height)
                 };
 
-            match style.clone_object_fit() {
+            match style.get_object_fit() {
                 ObjectFit::Fill => size,
                 ObjectFit::Contain => preserve_aspect_ratio_with_comparison(size, PartialOrd::le),
                 ObjectFit::Cover => preserve_aspect_ratio_with_comparison(size, PartialOrd::ge),
@@ -465,7 +493,7 @@ impl ReplacedContents {
             }
         });
 
-        let object_position = style.clone_object_position();
+        let object_position = style.get_object_position();
         let horizontal_position = object_position
             .horizontal
             .to_used_value(size.width - object_fit_size.width);
@@ -485,53 +513,71 @@ impl ReplacedContents {
         layout_context: &LayoutContext,
         style: &ServoArc<ComputedValues>,
         size: PhysicalSize<Au>,
-    ) -> Vec<Fragment> {
-        let (object_fit_size, rect) = self.calculate_fragment_rect(style, size);
+    ) -> Vec<FragmentAndLogicalRect> {
+        let (object_fit_size, mut rect) = self.calculate_fragment_rect(style, size);
         let clip = PhysicalRect::new(PhysicalPoint::origin(), size);
 
-        let mut base = BaseFragment::new(self.base_fragment_info, style.clone().into(), rect);
+        let base = BaseFragment::new(self.base_fragment_info, PhysicalSize::default());
+        let logical_rect = |rect| {
+            LogicalRect::from_physical(
+                rect,
+                style.writing_mode,
+                LogicalVec2::from_physical_size(&size, style.writing_mode),
+            )
+        };
         match &self.kind {
             ReplacedContentKind::Image(image_info) => image_info
                 .image
                 .as_ref()
-                .and_then(|image| match image {
-                    Image::Raster(raster_image) => raster_image.id,
-                    Image::Vector(vector_image) => {
-                        let scale = layout_context.style_context.device_pixel_ratio();
-                        let width = object_fit_size.width.scale_by(scale.0).to_px();
-                        let height = object_fit_size.height.scale_by(scale.0).to_px();
-                        let size = Size2D::new(width, height);
-                        let tag = self.base_fragment_info.tag?;
-                        layout_context
-                            .image_resolver
-                            .rasterize_vector_image(
-                                vector_image.id,
-                                size,
-                                tag.node,
-                                vector_image.svg_id.clone(),
-                            )
-                            .and_then(|i| i.id)
-                    },
+                .and_then(|image| {
+                    let scale = layout_context.style_context.device_pixel_ratio();
+                    let size = Size2D::new(
+                        object_fit_size.width.scale_by(scale.0).to_px(),
+                        object_fit_size.height.scale_by(scale.0).to_px(),
+                    );
+                    layout_context.image_resolver.image_key_from_cached_image(
+                        image,
+                        size,
+                        self.base_fragment_info.tag.map(|tag| tag.node),
+                    )
                 })
                 .map(|image_key| {
-                    Fragment::Image(ArcRefCell::new(ImageFragment {
-                        base,
-                        clip,
-                        image_key: Some(image_key),
-                        showing_broken_image_icon: image_info.showing_broken_image_icon,
-                        url: image_info.url.clone(),
-                    }))
+                    FragmentAndLogicalRect::new(
+                        Fragment::Image(Arc::new(ImageFragment {
+                            base,
+                            style: style.clone().into(),
+                            selected_style: self.selected_style.clone(),
+                            clip,
+                            image_key: Some(image_key),
+                            showing_broken_image_icon: image_info.showing_broken_image_icon,
+                            url: image_info.url.clone(),
+                            load_time: image_info.load_time,
+                            natural_width: self.natural_size.width,
+                            natural_height: self.natural_size.height,
+                            selected: self.selected.clone(),
+                        })),
+                        logical_rect(rect),
+                    )
                 })
                 .into_iter()
                 .collect(),
             ReplacedContentKind::Video(video_info) => {
-                vec![Fragment::Image(ArcRefCell::new(ImageFragment {
-                    base,
-                    clip,
-                    image_key: video_info.image_key,
-                    showing_broken_image_icon: false,
-                    url: None,
-                }))]
+                vec![FragmentAndLogicalRect::new(
+                    Fragment::Image(Arc::new(ImageFragment {
+                        base,
+                        style: style.clone().into(),
+                        selected_style: self.selected_style.clone(),
+                        clip,
+                        image_key: video_info.image_key,
+                        showing_broken_image_icon: false,
+                        url: video_info.poster_or_src_url.clone(),
+                        load_time: None,
+                        natural_width: self.natural_size.width,
+                        natural_height: self.natural_size.height,
+                        selected: self.selected.clone(),
+                    })),
+                    logical_rect(rect),
+                )]
             },
             ReplacedContentKind::IFrame(iframe) => {
                 let size = Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px());
@@ -545,13 +591,18 @@ impl ReplacedContents {
                         viewport_details: ViewportDetails {
                             size,
                             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
+                            device_size: layout_context.device_size.cast_unit(),
                         },
                     },
                 );
-                vec![Fragment::IFrame(ArcRefCell::new(IFrameFragment {
-                    base,
-                    pipeline_id: iframe.pipeline_id,
-                }))]
+                vec![FragmentAndLogicalRect::new(
+                    Fragment::IFrame(Arc::new(IFrameFragment {
+                        base,
+                        style: style.clone().into(),
+                        pipeline_id: iframe.pipeline_id,
+                    })),
+                    logical_rect(rect),
+                )]
             },
             ReplacedContentKind::Canvas(canvas_info) => {
                 if self.natural_size.width == Some(Au::zero()) ||
@@ -564,13 +615,22 @@ impl ReplacedContents {
                     return vec![];
                 };
 
-                vec![Fragment::Image(ArcRefCell::new(ImageFragment {
-                    base,
-                    clip,
-                    image_key: Some(image_key),
-                    showing_broken_image_icon: false,
-                    url: None,
-                }))]
+                vec![FragmentAndLogicalRect::new(
+                    Fragment::Image(Arc::new(ImageFragment {
+                        base,
+                        style: style.clone().into(),
+                        selected_style: self.selected_style.clone(),
+                        clip,
+                        image_key: Some(image_key),
+                        showing_broken_image_icon: false,
+                        url: None,
+                        load_time: None,
+                        natural_width: self.natural_size.width,
+                        natural_height: self.natural_size.height,
+                        selected: self.selected.clone(),
+                    })),
+                    logical_rect(rect),
+                )]
             },
             ReplacedContentKind::SVGElement {
                 vector_image,
@@ -581,7 +641,7 @@ impl ReplacedContents {
                 };
 
                 if !has_viewbox {
-                    base.rect = PhysicalSize::new(
+                    rect = PhysicalSize::new(
                         vector_image
                             .metadata
                             .width
@@ -594,12 +654,12 @@ impl ReplacedContents {
                             .map_or(MAX_AU, Au::from_px),
                     )
                     .into();
-                }
+                };
 
                 let scale = layout_context.style_context.device_pixel_ratio();
                 let raster_size = Size2D::new(
-                    base.rect.size.width.scale_by(scale.0).to_px(),
-                    base.rect.size.height.scale_by(scale.0).to_px(),
+                    rect.width().scale_by(scale.0).to_px(),
+                    rect.height().scale_by(scale.0).to_px(),
                 );
 
                 let tag = self.base_fragment_info.tag.unwrap();
@@ -609,17 +669,26 @@ impl ReplacedContents {
                         vector_image.id,
                         raster_size,
                         tag.node,
-                        vector_image.svg_id.clone(),
+                        vector_image.svg_id,
                     )
                     .and_then(|image| image.id)
                     .map(|image_key| {
-                        Fragment::Image(ArcRefCell::new(ImageFragment {
-                            base,
-                            clip,
-                            image_key: Some(image_key),
-                            showing_broken_image_icon: false,
-                            url: None,
-                        }))
+                        FragmentAndLogicalRect::new(
+                            Fragment::Image(Arc::new(ImageFragment {
+                                base,
+                                style: style.clone().into(),
+                                selected_style: self.selected_style.clone(),
+                                clip,
+                                image_key: Some(image_key),
+                                showing_broken_image_icon: false,
+                                url: None,
+                                load_time: None,
+                                natural_width: self.natural_size.width,
+                                natural_height: self.natural_size.height,
+                                selected: self.selected.clone(),
+                            })),
+                            logical_rect(rect),
+                        )
                     })
                     .into_iter()
                     .collect()
@@ -707,9 +776,9 @@ impl ReplacedContents {
         lazy_block_size: &LazySize,
     ) -> IndependentFormattingContextLayoutResult {
         let writing_mode = base.style.writing_mode;
-        let inline_size = containing_block_for_children.size.inline;
+        let inline_size = containing_block_for_children.inline_size();
         let content_block_size = self.content_size(
-            Direction::Block,
+            LogicalAxis::Block,
             preferred_aspect_ratio,
             &|| SizeConstraint::Definite(inline_size),
             &|| self.fallback_block_size(writing_mode),
@@ -727,9 +796,18 @@ impl ReplacedContents {
             // The result doesn't depend on `containing_block_for_children.size.block`,
             // but it depends on `lazy_block_size`, which is probably tied to that.
             depends_on_block_constraints: true,
-            fragments: self.make_fragments(layout_context, &base.style, size),
+            fragments: FragmentChildren(self.make_fragments(layout_context, &base.style, size)),
             specific_layout_info: None,
         }
+    }
+
+    /// Set whether or not this [`ReplacedContents`] is selected. Returns `true` if anything
+    /// changed.
+    pub(crate) fn set_selection(&self, selected: bool) -> bool {
+        // Only build a display list if the value changed and its content actually paints a
+        // selection highlight.
+        self.kind.paints_selection_highlight() &&
+            self.selected.swap(selected, Ordering::Relaxed) != selected
     }
 }
 
@@ -739,10 +817,11 @@ impl ComputeInlineContentSizes for ReplacedContents {
         _: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
+        debug_assert!(!constraint_space.has_quirky_block_size.0);
         let inline_content_size = self.content_size(
-            Direction::Inline,
+            LogicalAxis::Inline,
             constraint_space.preferred_aspect_ratio,
-            &|| constraint_space.block_size,
+            &|| constraint_space.maybe_quirky_block_size,
             &|| self.fallback_inline_size(constraint_space.style.writing_mode),
         );
         InlineContentSizesResult {

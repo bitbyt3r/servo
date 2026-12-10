@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <title>CSS Values and Units Test: attr() security limitations</title>
 <link rel="help" href="https://drafts.csswg.org/css-values-5/#attr-security">
+<link rel="help" href="https://drafts.csswg.org/cssom/#serialize-a-url">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
 
@@ -16,14 +17,12 @@
     initial-value: "empty";
   }
   div {
-    --condition-val: 3;
-    --str: text;
-    --true: true;
     --some-string: attr(data-foo);
     --some-string-list: "https://does-not-exist-2.test/404.png" attr(data-foo);
     --some-other-url: attr(data-foo);
     --image-set-valid:  url("https://does-not-exist.test/404.png") type(attr(data-foo));
     --image-set-invalid: attr(data-foo type(<url>)) 1x;
+    --url-after-gradients: linear-gradient(black, white), linear-gradient(black, white), image-set(attr(data-foo));
   }
 </style>
 
@@ -51,6 +50,19 @@
         }, `'${property}: ${attrString}' with data-foo="${attrValue}"`);
 
         elem.style.setProperty(property, null);
+    }
+
+    function test_attr_shorthand(shorthand, longhand, attrString, attrValue, expectedValue) {
+        var elem = document.getElementById("attr");
+        elem.setAttribute("data-foo", attrValue);
+        elem.style.setProperty(shorthand, attrString);
+
+        test(() => {
+            assert_equals(window.getComputedStyle(elem).getPropertyValue(longhand),
+                          expectedValue);
+        }, `'${shorthand}: ${attrString}' with data-foo="${attrValue}"`);
+
+        elem.style.setProperty(shorthand, null);
     }
 
     function test_registered_custom_property(customPropertyName, customPropertySyntax, customPropertyInitialValue,
@@ -84,6 +96,11 @@
               `image-set(attr(data-foo))`,
               url,
               'none');
+    test_attr_shorthand('background',
+                        'background-image',
+                        `image-set(attr(data-foo))`,
+                        url,
+                        'none');
     test_attr('background-image',
               `image-set("${url}")`,
               url,
@@ -100,7 +117,7 @@
     test_attr('background-image',
               `src("${url}")`,
               url,
-              `src(url("${url}"))`);
+              `url("${url}")`);
 
     // The following string() function is under discussion in the working group and does not exist yet.
     test_attr('--x',
@@ -114,12 +131,8 @@
     test_attr('background-image',
               'src(string("https://does-not-exist.test/""404.png"))',
               '/404.png',
-              `src(url("${url}"))`);
-
-    test_attr('--x',
-              `attr(data-foo type(<url>))`,
-              `url(${url})`,
               `url("${url}")`);
+
     test_attr('background-image',
               `attr(data-foo type(<url>))`,
               `url(${url})`,
@@ -207,75 +220,17 @@
               url,
               'none');
 
-    // Test attr-tainting carries through if() function.
-    test_attr('--x',
-              `image-set(if(style(--true): attr(data-foo);))`,
-              url,
-              `image-set("${url}")`);
+    // Verify attr()-tainting is relative to the substituted value.
     test_attr('background-image',
-              'image-set(if(style(--true): attr(data-foo);))',
-              url,
+              `attr(data-foo type(*))`,
+              `linear-gradient(black, white), url(${url})`,
               'none');
     test_attr('background-image',
-              `image-set(
-                if(style(--true): url(${url2});
-                   else: attr(data-foo);))`,
-              url2,
-              `image-set(url("${url2}") 1dppx)`);
-    test_attr('background-image',
-              `image-set(
-                if(style(--some-string): url(${url});))`,
+              `var(--url-after-gradients)`,
               url,
               'none');
     test_attr('background-image',
-              `image-set(
-                if(style(--condition-val: attr(data-foo type(*))): url(${url});))`,
-              '3',
-              'none');
-    test_attr('background-image',
-              `image-set(
-                if(style(--condition-val: attr(data-foo type(*))): url(${url});
-                   style(--true): url(${url});
-                   else: url(${url});))`,
-              '1',
-              'none');
-    test_attr('background-image',
-              `image-set(if(style(--true): url(${url});
-                            style(--condition-val): url(${url});
-                            else: url(${url});))`,
-              'attr(data-foo type(*))',
-              `image-set(url("${url}") 1dppx)`);
-    test_attr('background-image',
-              `image-set(
-                if(style(--condition-val: if(style(--true): attr(data-foo type(*));)): url(${url});))`,
-              '3',
-              'none');
-    test_attr('--x',
-              `image-set(if(style(--condition-val: if(style(--true): attr(data-foo type(*));)): url(${url});))`,
-              '3',
-              `image-set(url(${url}))`);
-    test_attr('--x',
-              `image-set(if(style(--condition-val >= attr(data-foo type(*))): url(${url});))`,
-              '3',
-              `image-set(url(${url}))`);
-    test_attr('background-image',
-              `image-set(
-                if(style(--condition-val >= attr(data-foo type(*))): url(${url});))`,
-              '3',
-              'none');
-    test_attr('background-image',
-              `image-set(
-                if(style(--condition-val < attr(data-foo type(*))): url(${url});))`,
-              '3',
-              'none');
-    test_attr('background-image',
-              `image-set(
-                if(style(--str < attr(data-foo type(*))): url(${url});))`,
-              '3',
-              'none');
-    test_attr('background-image',
-              `image-set(
-                if(style(--condition-val < attr(data-foo type(*))): url(${url});))`,
-              'text',
+              `var(--undefined, var(--url-after-gradients))`,
+              url,
               'none');
 </script>

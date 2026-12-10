@@ -25,7 +25,6 @@ use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::WebViewId;
 use servo_base::threadpool::ThreadPool;
 use servo_base::{read_json_from_file, write_json_to_file};
-use servo_config::pref;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
 use uuid::Uuid;
@@ -37,16 +36,15 @@ const QUOTA_SIZE_LIMIT: usize = 5 * 1024 * 1024;
 
 pub trait WebStorageThreadFactory {
     fn new(
-        config_dir: Option<PathBuf>,
+        storage_directory: Option<PathBuf>,
         mem_profiler_chan: MemProfilerChan,
         reporter_name: String,
     ) -> Self;
 }
 
 impl WebStorageThreadFactory for GenericSender<WebStorageThreadMsg> {
-    /// Create a storage thread
     fn new(
-        config_dir: Option<PathBuf>,
+        storage_directory: Option<PathBuf>,
         mem_profiler_chan: MemProfilerChan,
         reporter_name: String,
     ) -> GenericSender<WebStorageThreadMsg> {
@@ -56,7 +54,7 @@ impl WebStorageThreadFactory for GenericSender<WebStorageThreadMsg> {
             .name("WebStorageManager".to_owned())
             .spawn(move || {
                 mem_profiler_chan.run_with_memory_reporting(
-                    || WebStorageManager::new(port, config_dir).start(),
+                    || WebStorageManager::new(port, storage_directory).start(),
                     reporter_name,
                     chan2,
                     WebStorageThreadMsg::CollectMemoryReport,
@@ -67,7 +65,7 @@ impl WebStorageThreadFactory for GenericSender<WebStorageThreadMsg> {
     }
 }
 
-#[derive(Deserialize, MallocSizeOf, Serialize)]
+#[derive(Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct StorageOrigins {
     // TODO: Consider grouping by eTLD+1
     // TODO: Consider ImmutableOrigin instead of String for tracking origins
@@ -86,7 +84,7 @@ impl StorageOrigins {
     /// Returns `true` if a new origin descriptor was created, or `false` if
     /// one already existed.
     fn ensure_origin_descriptor(&mut self, origin: &ImmutableOrigin) -> bool {
-        let origin = origin.ascii_serialization();
+        let origin = origin.ascii_serialization().into_owned();
         match self.origin_descriptors.entry(origin.clone()) {
             Entry::Occupied(_) => false,
             Entry::Vacant(entry) => {
@@ -139,10 +137,12 @@ impl OriginEntry {
     }
 
     pub fn insert(&mut self, key: String, value: String) -> Option<String> {
-        let old_value = self.tree.insert(key.clone(), value.clone());
+        let key_len = key.len();
+        let value_len = value.len();
+        let old_value = self.tree.insert(key, value);
         let size_change = match &old_value {
-            Some(old) => value.len() as isize - old.len() as isize,
-            None => (key.len() + value.len()) as isize,
+            Some(old) => value_len as isize - old.len() as isize,
+            None => (key_len + value_len) as isize,
         };
         self.size = (self.size as isize + size_change) as usize;
         old_value
@@ -210,7 +210,7 @@ struct WebStorageManager {
     session_storage_origins: StorageOrigins,
     local_storage_origins: StorageOrigins,
     session_data: FxHashMap<WebViewId, FxHashMap<ImmutableOrigin, OriginEntry>>,
-    config_dir: Option<PathBuf>,
+    storage_directory: Option<PathBuf>,
     thread_pool: Arc<ThreadPool>,
     environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<SqliteEngine>>,
 }
@@ -218,26 +218,22 @@ struct WebStorageManager {
 impl WebStorageManager {
     fn new(
         port: GenericReceiver<WebStorageThreadMsg>,
-        config_dir: Option<PathBuf>,
+        storage_directory: Option<PathBuf>,
     ) -> WebStorageManager {
-        let mut local_storage_origins = StorageOrigins::new();
-        if let Some(ref config_dir) = config_dir {
-            read_json_from_file(&mut local_storage_origins, config_dir, "localstorage.json");
-        }
-        // Uses an estimate of the system cpus to process Webstorage transactions
-        // See https://doc.rust-lang.org/stable/std/thread/fn.available_parallelism.html
-        // If no information can be obtained about the system, uses 4 threads as a default
-        let thread_count = thread::available_parallelism()
-            .map(|i| i.get())
-            .unwrap_or(pref!(threadpools_fallback_worker_num) as usize)
-            .min(pref!(threadpools_webstorage_workers_max).max(1) as usize);
+        let local_storage_origins = storage_directory
+            .as_ref()
+            .and_then(|storage_directory| {
+                read_json_from_file(storage_directory, "localstorage.json").ok()
+            })
+            .unwrap_or_default();
+
         WebStorageManager {
             port,
             session_storage_origins: StorageOrigins::new(),
             local_storage_origins,
             session_data: FxHashMap::default(),
-            config_dir,
-            thread_pool: Arc::new(ThreadPool::new(thread_count, "WebStorage".to_string())),
+            storage_directory,
+            thread_pool: ThreadPool::global(),
             environments: FxHashMap::default(),
         }
     }
@@ -322,14 +318,18 @@ impl WebStorageManager {
     }
 
     fn save_local_storage_origins(&self) {
-        if let Some(ref config_dir) = self.config_dir {
-            write_json_to_file(&self.local_storage_origins, config_dir, "localstorage.json");
+        if let Some(ref storage_directory) = self.storage_directory {
+            write_json_to_file(
+                &self.local_storage_origins,
+                storage_directory,
+                "localstorage.json",
+            );
         }
     }
 
     fn get_origin_location(&self, origin: &ImmutableOrigin) -> Option<PathBuf> {
-        match &self.config_dir {
-            Some(config_dir) => {
+        match &self.storage_directory {
+            Some(storage_directory) => {
                 const NAMESPACE_SERVO_WEBSTORAGE: &uuid::Uuid = &Uuid::from_bytes([
                     0x37, 0x9e, 0x56, 0xb0, 0x1a, 0x76, 0x44, 0xc5, 0xa4, 0xdb, 0xe2, 0x18, 0xc5,
                     0xc8, 0xa3, 0x5d,
@@ -338,7 +338,11 @@ impl WebStorageManager {
                     NAMESPACE_SERVO_WEBSTORAGE,
                     origin.ascii_serialization().as_bytes(),
                 );
-                Some(config_dir.join("webstorage").join(origin_uuid.to_string()))
+                Some(
+                    storage_directory
+                        .join("webstorage")
+                        .join(origin_uuid.to_string()),
+                )
             },
             None => None,
         }
@@ -546,6 +550,10 @@ impl WebStorageManager {
 
         let mut new_total_size = total_size + value.len();
         if let Some(old_value) = entry.inner().get(&name) {
+            if old_value == &value {
+                sender.send(Ok((false, None))).unwrap();
+                return;
+            }
             new_total_size -= old_value.len();
         } else {
             new_total_size += name.len();
@@ -553,23 +561,14 @@ impl WebStorageManager {
 
         let message = if new_total_size > QUOTA_SIZE_LIMIT {
             Err(())
-        } else {
-            let result =
-                entry
-                    .insert(name.clone(), value.clone())
-                    .map_or(Ok((true, None)), |old| {
-                        if old == value {
-                            Ok((false, None))
-                        } else {
-                            Ok((true, Some(old)))
-                        }
-                    });
-            if storage_type == WebStorageType::Local {
-                if let Ok(env) = self.get_environment_mut(&origin) {
-                    env.set(&name, &value);
-                }
+        } else if storage_type == WebStorageType::Local {
+            let old_value = entry.insert(name.clone(), value.clone());
+            if let Ok(env) = self.get_environment_mut(&origin) {
+                env.set(&name, &value);
             }
-            result
+            Ok((true, old_value))
+        } else {
+            Ok((true, entry.insert(name, value)))
         };
         sender.send(message).unwrap();
     }
@@ -600,10 +599,10 @@ impl WebStorageManager {
         let data = self.select_data_mut(storage_type, webview_id, origin.clone());
         let old_value = data.and_then(|entry| entry.remove(&name));
         sender.send(old_value).unwrap();
-        if storage_type == WebStorageType::Local {
-            if let Ok(env) = self.get_environment_mut(&origin) {
-                env.delete(&name);
-            }
+        if storage_type == WebStorageType::Local &&
+            let Ok(env) = self.get_environment_mut(&origin)
+        {
+            env.delete(&name);
         }
     }
 
@@ -625,10 +624,10 @@ impl WebStorageManager {
                 }
             }))
             .unwrap();
-        if storage_type == WebStorageType::Local {
-            if let Ok(env) = self.get_environment_mut(&origin) {
-                env.clear();
-            }
+        if storage_type == WebStorageType::Local &&
+            let Ok(env) = self.get_environment_mut(&origin)
+        {
+            env.clear();
         }
     }
 
@@ -664,7 +663,7 @@ impl WebStorageManager {
             WebStorageType::Local => {
                 let origins = self.local_storage_origins.take_origins_for_sites(sites);
 
-                if self.config_dir.is_some() {
+                if self.storage_directory.is_some() {
                     for origin in origins {
                         self.environments.remove(&origin);
 

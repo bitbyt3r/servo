@@ -6,18 +6,24 @@ use std::cell::Cell;
 use std::default::Default;
 
 use bitflags::bitflags;
+#[cfg(feature = "devtools")]
 use devtools_traits::{TimelineMarker, TimelineMarkerType};
 use dom_struct::dom_struct;
 use embedder_traits::InputEventResult;
+use js::context::JSContext;
 use js::rust::HandleObject;
 use keyboard_types::{Key, NamedKey};
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::PointerEventBinding::PointerEventMethods;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::match_domstring_ascii;
+use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+use script_bindings::traits::DomEventTrait;
 use servo_base::cross_process_instant::CrossProcessInstant;
+use smallvec::SmallVec;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::callback::ExceptionHandling;
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::EventBinding;
 use crate::dom::bindings::codegen::Bindings::EventBinding::{EventConstants, EventMethods};
 use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
@@ -30,22 +36,26 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object_with_proto};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
-use crate::dom::html::input_element::InputActivationState;
 use crate::dom::mouseevent::MouseEvent;
+use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::shadowroot::ShadowRoot;
+use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
-use crate::dom::virtualmethods::vtable_for;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
-use crate::task::TaskOnce;
+use crate::tasks::task::TaskOnce;
+
+/// Number of event path segments stored inline.
+/// TODO: confirm with benchmarks/real pages this is a good size?
+const EVENT_PATH_INLINE_CAPACITY: usize = 8;
 
 /// <https://dom.spec.whatwg.org/#concept-event>
 #[dom_struct]
@@ -82,7 +92,8 @@ pub(crate) struct Event {
     time_stamp: CrossProcessInstant,
 
     /// <https://dom.spec.whatwg.org/#event-path>
-    path: DomRefCell<Vec<EventPathSegment>>,
+    #[custom_trace]
+    path: DomRefCell<SmallVec<[EventPathSegment; EVENT_PATH_INLINE_CAPACITY]>>,
 
     /// <https://dom.spec.whatwg.org/#event-relatedtarget>
     related_target: MutNullableDom<EventTarget>,
@@ -129,37 +140,37 @@ impl Event {
         }
     }
 
-    pub(crate) fn new_uninitialized(global: &GlobalScope, can_gc: CanGc) -> DomRoot<Event> {
-        Self::new_uninitialized_with_proto(global, None, can_gc)
+    pub(crate) fn new_uninitialized(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Event> {
+        Self::new_uninitialized_with_proto(cx, global, None)
     }
 
     pub(crate) fn new_uninitialized_with_proto(
+        cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
     ) -> DomRoot<Event> {
-        reflect_dom_object_with_proto(Box::new(Event::new_inherited()), global, proto, can_gc)
+        reflect_dom_object_with_proto(cx, Box::new(Event::new_inherited()), global, proto)
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         type_: Atom,
         bubbles: EventBubbles,
         cancelable: EventCancelable,
-        can_gc: CanGc,
     ) -> DomRoot<Event> {
-        Self::new_with_proto(global, None, type_, bubbles, cancelable, can_gc)
+        Self::new_with_proto(cx, global, None, type_, bubbles, cancelable)
     }
 
     fn new_with_proto(
+        cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
         type_: Atom,
         bubbles: EventBubbles,
         cancelable: EventCancelable,
-        can_gc: CanGc,
     ) -> DomRoot<Event> {
-        let event = Event::new_uninitialized_with_proto(global, proto, can_gc);
+        let event = Event::new_uninitialized_with_proto(cx, global, proto);
 
         // NOTE: The spec doesn't tell us to call init event here, it just happens to do what we need.
         event.init_event(type_, bool::from(bubbles), bool::from(cancelable));
@@ -286,47 +297,36 @@ impl Event {
     /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
     pub(crate) fn dispatch(
         &self,
+        cx: &mut JSContext,
         target: &EventTarget,
         legacy_target_override: bool,
-        can_gc: CanGc,
     ) -> bool {
-        self.dispatch_inner(target, legacy_target_override, None, can_gc)
+        self.dispatch_inner(cx, target, legacy_target_override, None)
     }
 
-    pub(crate) fn dispatch_with_legacy_output_did_listeners_throw(
-        &self,
-        target: &EventTarget,
-        legacy_target_override: bool,
-        legacy_output_did_listeners_throw: &Cell<bool>,
-        can_gc: CanGc,
-    ) -> bool {
-        self.dispatch_inner(
-            target,
-            legacy_target_override,
-            Some(legacy_output_did_listeners_throw),
-            can_gc,
-        )
-    }
-
+    /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
     fn dispatch_inner(
         &self,
+        cx: &mut JSContext,
         target: &EventTarget,
         legacy_target_override: bool,
         legacy_output_did_listeners_throw: Option<&Cell<bool>>,
-        can_gc: CanGc,
     ) -> bool {
-        // TODO https://github.com/servo/servo/issues/44499
-        #[allow(unsafe_code)]
-        let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
-        let cx = &mut cx;
-
-        // > When a user interaction causes firing of an activation triggering input event in a Document document, the user agent
-        // > must perform the following activation notification steps before dispatching the event:
-        // <https://html.spec.whatwg.org/multipage/#user-activation-processing-model>
+        // From <https://html.spec.whatwg.org/multipage/#user-activation-processing-model>:
+        // > When a user interaction causes firing of an activation triggering
+        // > input event in a Document document, the user agent must perform
+        // > the following activation notification steps before dispatching the event:
         if self.is_an_activation_triggering_input_event() {
             // TODO: it is not quite clear what does the spec mean by in a `Document`. https://github.com/whatwg/html/issues/12126
             if let Some(document) = target.downcast::<Node>().map(|node| node.owner_doc()) {
                 UserActivation::handle_user_activation_notification(&document);
+            }
+            // From <https://w3c.github.io/event-timing/#set-event-timing-entry-duration>:
+            // Step 6.4. Set window’s has dispatched input event to true.
+            // Note: Spec refers use of interactionId for this,
+            // HTML "activation triggering input event" is a close approximation
+            if let Some(window) = target.global().downcast::<Window>() {
+                window.mark_has_dispatched_input_event();
             }
         }
 
@@ -338,6 +338,18 @@ impl Event {
 
         // Step 1. Set event’s dispatch flag.
         self.set_flags(EventFlags::Dispatch);
+
+        // From <https://www.w3.org/TR/largest-contentful-paint/#sec-modifications-DOM>
+        // > Right after step 1, we add the following step:
+        // > > If target’s relevant global object is a Window object, event’s
+        // > > type is scroll and its isTrusted is true, set target’s relevant
+        // > > global object’s has dispatched scroll event to true.
+        if let Some(window) = target.global().downcast::<Window>() &&
+            self.type_() == *"scroll" &&
+            self.is_trusted.get()
+        {
+            window.mark_has_dispatched_scroll_event();
+        }
 
         // Step 2. Let targetOverride be target, if legacy target override flag is not given,
         // and target’s associated Document otherwise.
@@ -355,10 +367,13 @@ impl Event {
         // Step 3. Let activationTarget be null.
         let mut activation_target = None;
 
+        // event's relatedTarget is not mutated while the path is being constructed, so root it once
+        // here instead of re-rooting it on every ancestor step below.
+        let event_related_target = self.related_target.get();
+
         // Step 4. Let relatedTarget be the result of retargeting event’s relatedTarget against target.
-        let related_target = self
-            .related_target
-            .get()
+        let related_target = event_related_target
+            .as_ref()
             .map(|related_target| related_target.retarget(&target));
 
         // Step 5. Let clearTargets be false.
@@ -367,7 +382,7 @@ impl Event {
         // Step 6. If target is not relatedTarget or target is event’s relatedTarget:
         let mut pre_activation_result: Option<InputActivationState> = None;
         if related_target.as_ref() != Some(&target) ||
-            self.related_target.get().as_ref() == Some(&target)
+            event_related_target.as_ref() == Some(&target)
         {
             // Step 6.1. Let touchTargets be a new list.
             // TODO
@@ -386,18 +401,17 @@ impl Event {
                 false,
             );
 
-            // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and
-            // event’s type attribute is "click"; otherwise false.
+            // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and event’s
+            // type attribute is "click"; otherwise false.
             let is_activation_event = self.is::<MouseEvent>() && self.type_() == atom!("click");
 
             // Step 6.5. If isActivationEvent is true and target has activation behavior,
             // then set activationTarget to target.
-            if is_activation_event {
-                if let Some(element) = target.downcast::<Element>() {
-                    if element.as_maybe_activatable().is_some() {
-                        activation_target = Some(DomRoot::from_ref(element));
-                    }
-                }
+            if is_activation_event &&
+                let Some(element) = target.downcast::<Element>() &&
+                element.as_maybe_activatable().is_some()
+            {
+                activation_target = Some(DomRoot::from_ref(element));
             }
 
             // Step 6.6. Let slottable be target, if target is a slottable and is assigned, and null otherwise.
@@ -417,6 +431,13 @@ impl Event {
             // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
             let mut parent_or_none = target.get_the_parent(self);
             let mut done = false;
+
+            let target_root_of = |target: &EventTarget| {
+                target
+                    .downcast::<Node>()
+                    .map(|node| node.GetRootNode(&GetRootNodeOptions::empty()))
+            };
+            let mut target_root = target_root_of(&target);
 
             // Step 6.9. While parent is non-null:
             while let Some(parent) = parent_or_none.clone() {
@@ -450,9 +471,8 @@ impl Event {
                 }
 
                 // Step 6.9.3. Let relatedTarget be the result of retargeting event’s relatedTarget against parent.
-                let related_target = self
-                    .related_target
-                    .get()
+                let related_target = event_related_target
+                    .as_ref()
                     .map(|related_target| related_target.retarget(&parent));
 
                 // Step 6.9.4. Let touchTargets be a new list.
@@ -464,23 +484,30 @@ impl Event {
 
                 // Step 6.9.6. If parent is a Window object, or parent is a node and target’s root is a
                 // shadow-including inclusive ancestor of parent:
-                let root_is_shadow_inclusive_ancestor = parent
-                    .downcast::<Node>()
-                    .zip(target.downcast::<Node>())
-                    .is_some_and(|(parent, target)| {
-                        target
-                            .GetRootNode(&GetRootNodeOptions::empty())
-                            .is_shadow_including_inclusive_ancestor_of(parent)
-                    });
+                let root_is_shadow_inclusive_ancestor =
+                    match (parent.downcast::<Node>(), target_root.as_ref()) {
+                        (Some(parent_node), Some(root)) => {
+                            // Fast path: when `target` is a connected node outside any shadow
+                            // tree, its root is the Document. Every node reached by walking up
+                            // from `target` shares that document, so the Document is always a
+                            // shadow-including inclusive ancestor of `parent`. This avoids an
+                            // O(depth) ancestor walk here, which otherwise makes building the
+                            // path O(depth^2).
+                            root.is::<Document>() ||
+                                root.is_shadow_including_inclusive_ancestor_of(parent_node)
+                        },
+                        _ => false,
+                    };
                 if parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
                     // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
                     // is null, and parent has activation behavior, then set activationTarget to parent.
-                    if is_activation_event && activation_target.is_none() && self.bubbles.get() {
-                        if let Some(element) = parent.downcast::<Element>() {
-                            if element.as_maybe_activatable().is_some() {
-                                activation_target = Some(DomRoot::from_ref(element));
-                            }
-                        }
+                    if is_activation_event &&
+                        activation_target.is_none() &&
+                        self.bubbles.get() &&
+                        let Some(element) = parent.downcast::<Element>() &&
+                        element.as_maybe_activatable().is_some()
+                    {
+                        activation_target = Some(DomRoot::from_ref(element));
                     }
 
                     // Step 6.9.6.2. Append to an event path with event, parent, null, relatedTarget, touchTargets,
@@ -502,15 +529,17 @@ impl Event {
                 else {
                     // Step 6.9.8.1. Set target to parent.
                     target = parent.clone();
+                    // `target` changed, so its cached root node is stale.
+                    target_root = target_root_of(&target);
 
                     // Step 6.9.8.2. If isActivationEvent is true, activationTarget is null, and target has
                     // activation behavior, then set activationTarget to target.
-                    if is_activation_event && activation_target.is_none() {
-                        if let Some(element) = parent.downcast::<Element>() {
-                            if element.as_maybe_activatable().is_some() {
-                                activation_target = Some(DomRoot::from_ref(element));
-                            }
-                        }
+                    if is_activation_event &&
+                        activation_target.is_none() &&
+                        let Some(element) = parent.downcast::<Element>() &&
+                        element.as_maybe_activatable().is_some()
+                    {
+                        activation_target = Some(DomRoot::from_ref(element));
                     }
 
                     // Step 6.9.8.3. Append to an event path with event, parent, target, relatedTarget,
@@ -573,8 +602,30 @@ impl Event {
                     .and_then(|activatable| activatable.legacy_pre_activation_behavior(cx));
             }
 
+            #[cfg(not(feature = "devtools"))]
+            let timeline_window: Option<DomRoot<Window>> = None;
+            #[cfg(feature = "devtools")]
             let timeline_window = DomRoot::downcast::<Window>(target.global())
                 .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
+
+            // Precompute, for each segment, the index of the segment whose shadow-adjusted
+            // target applies to it (its own, or the nearest preceding one that is non-null).
+            // "invoke" uses this to set event.target so resolving it once here turns invoke's
+            // per-segment backward scan which made dispatch O(path^2) into O(path). Indices
+            // keep this free of unrooted GC pointers: the targets stay reachable through the
+            // traced `self.path`.
+            let target_indices: SmallVec<[usize; EVENT_PATH_INLINE_CAPACITY]> = {
+                let path = self.path.borrow();
+                let mut current = 0;
+                let mut indices = SmallVec::with_capacity(path.len());
+                for (index, segment) in path.iter().enumerate() {
+                    if segment.shadow_adjusted_target.is_some() {
+                        current = index;
+                    }
+                    indices.push(current);
+                }
+                indices
+            };
 
             // Step 6.13. For each struct in event’s path, in reverse order:
             for (index, segment) in self.path.borrow().iter().enumerate().rev() {
@@ -590,13 +641,13 @@ impl Event {
 
                 // Step 6.13.3. Invoke with struct, event, "capturing", and legacyOutputDidListenersThrowFlag if given.
                 invoke(
+                    cx,
                     segment,
-                    index,
+                    target_indices[index],
                     self,
                     ListenerPhase::Capturing,
                     timeline_window.as_deref(),
                     legacy_output_did_listeners_throw,
-                    can_gc,
                 )
             }
 
@@ -620,13 +671,13 @@ impl Event {
 
                 // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
                 invoke(
+                    cx,
                     segment,
-                    index,
+                    target_indices[index],
                     self,
                     ListenerPhase::Bubbling,
                     timeline_window.as_deref(),
                     legacy_output_did_listeners_throw,
-                    can_gc,
                 );
             }
         }
@@ -655,11 +706,11 @@ impl Event {
                     let vtable = vtable_for(node);
                     vtable.handle_event(cx, self);
                 }
-            } else if let Some(target) = self.GetTarget() {
-                if let Some(node) = target.downcast::<Node>() {
-                    let vtable = vtable_for(node);
-                    vtable.handle_event(cx, self);
-                }
+            } else if let Some(target) = self.GetTarget() &&
+                let Some(node) = target.downcast::<Node>()
+            {
+                let vtable = vtable_for(node);
+                vtable.handle_event(cx, self);
             }
         }
 
@@ -769,37 +820,31 @@ impl Event {
     }
 
     /// <https://dom.spec.whatwg.org/#firing-events>
-    pub(crate) fn fire(&self, target: &EventTarget, can_gc: CanGc) -> bool {
+    pub(crate) fn fire(&self, cx: &mut JSContext, target: &EventTarget) -> bool {
         self.set_trusted(true);
-
-        target.dispatch_event(self, can_gc)
+        self.dispatch(cx, target, false)
     }
 
     pub(crate) fn fire_with_legacy_output_did_listeners_throw(
         &self,
+        cx: &mut JSContext,
         target: &EventTarget,
         legacy_output_did_listeners_throw: &Cell<bool>,
-        can_gc: CanGc,
     ) -> bool {
         self.set_trusted(true);
-        self.dispatch_with_legacy_output_did_listeners_throw(
-            target,
-            false,
-            legacy_output_did_listeners_throw,
-            can_gc,
-        )
+        self.dispatch_inner(cx, target, false, Some(legacy_output_did_listeners_throw))
     }
 
     /// <https://dom.spec.whatwg.org/#inner-event-creation-steps>
     fn inner_creation_steps(
+        cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
         init: &EventBinding::EventInit,
-        can_gc: CanGc,
     ) -> DomRoot<Event> {
         // Step 1. Let event be the result of creating a new object using eventInterface.
         // If realm is non-null, then use that realm; otherwise, use the default behavior defined in Web IDL.
-        let event = Event::new_uninitialized_with_proto(global, proto, can_gc);
+        let event = Event::new_uninitialized_with_proto(cx, global, proto);
 
         // Step 2. Set event’s initialized flag.
         event.set_flags(EventFlags::Initialized);
@@ -859,15 +904,15 @@ impl Event {
 impl EventMethods<crate::DomTypeHolder> for Event {
     /// <https://dom.spec.whatwg.org/#concept-event-constructor>
     fn Constructor(
+        cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         type_: DOMString,
         init: &EventBinding::EventInit,
     ) -> Fallible<DomRoot<Event>> {
         // Step 1. Let event be the result of running the inner event creation steps with
         // this interface, null, now, and eventInitDict.
-        let event = Event::inner_creation_steps(global, proto, init, can_gc);
+        let event = Event::inner_creation_steps(cx, global, proto, init);
 
         // Step 2. Initialize event’s type attribute to type.
         *event.type_.borrow_mut() = Atom::from(type_);
@@ -883,7 +928,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-type>
     fn Type(&self) -> DOMString {
-        DOMString::from(&*self.type_()) // FIXME(ajeffrey): Directly convert from Atom to DOMString
+        TracedDOMString::from(self.type_()).root()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-target>
@@ -904,14 +949,14 @@ impl EventMethods<crate::DomTypeHolder> for Event {
     /// <https://dom.spec.whatwg.org/#dom-event-composedpath>
     fn ComposedPath(&self) -> Vec<DomRoot<EventTarget>> {
         // Step 1. Let composedPath be an empty list.
-        let mut composed_path = vec![];
+        let mut reversed_composed_path = vec![];
 
         // Step 2. Let path be this’s path.
         let path = self.path.borrow();
 
         // Step 3. If path is empty, then return composedPath.
         if path.is_empty() {
-            return composed_path;
+            return reversed_composed_path;
         }
 
         // Step 4. Let currentTarget be this’s currentTarget attribute value.
@@ -919,7 +964,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
         // Step 5. Append currentTarget to composedPath.
         // TODO: https://github.com/whatwg/dom/issues/1343
-        composed_path.push(current_target.clone().expect(
+        reversed_composed_path.push(current_target.clone().expect(
             "Since the event's path is not empty it is being dispatched and must have a current target",
         ));
 
@@ -973,8 +1018,10 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
             // Step 12.2 If currentHiddenLevel is less than or equal to maxHiddenLevel,
             // then prepend path[index]'s invocation target to composedPath.
+            //
+            // Note: prepend one by one is slow. Reverse once after loop.
             if current_hidden_level <= max_hidden_level {
-                composed_path.insert(0, element.invocation_target.as_rooted());
+                reversed_composed_path.push(element.invocation_target.as_rooted());
             }
 
             // Step 12.3 If path[index]'s slot-in-closed-tree is true:
@@ -992,6 +1039,9 @@ impl EventMethods<crate::DomTypeHolder> for Event {
             // Step 12.4 Decrease index by 1.
         }
 
+        // Reverse once to achieve step 12.2's prepend.
+        reversed_composed_path.reverse();
+        let mut composed_path = reversed_composed_path;
         // Step 13. Set currentHiddenLevel and maxHiddenLevel to currentTargetHiddenSubtreeLevel.
         current_hidden_level = current_target_hidden_subtree_level;
         max_hidden_level = current_target_hidden_subtree_level;
@@ -1091,9 +1141,9 @@ impl EventMethods<crate::DomTypeHolder> for Event {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-timestamp>
-    fn TimeStamp(&self) -> DOMHighResTimeStamp {
+    fn TimeStamp(&self, cx: &mut JSContext) -> DOMHighResTimeStamp {
         self.global()
-            .performance()
+            .performance(cx)
             .to_dom_high_res_time_stamp(self.time_stamp)
     }
 
@@ -1241,7 +1291,7 @@ pub(crate) struct EventTask {
 }
 
 impl TaskOnce for EventTask {
-    fn run_once(self, cx: &mut js::context::JSContext) {
+    fn run_once(self, cx: &mut JSContext) {
         let target = self.target.root();
         let bubbles = self.bubbles;
         let cancelable = self.cancelable;
@@ -1262,7 +1312,7 @@ pub(crate) struct SimpleEventTask {
 }
 
 impl TaskOnce for SimpleEventTask {
-    fn run_once(self, cx: &mut js::context::JSContext) {
+    fn run_once(self, cx: &mut JSContext) {
         let target = self.target.root();
         target.fire_event(cx, self.name);
     }
@@ -1270,22 +1320,19 @@ impl TaskOnce for SimpleEventTask {
 
 /// <https://dom.spec.whatwg.org/#concept-event-listener-invoke>
 fn invoke(
+    cx: &mut JSContext,
     segment: &EventPathSegment,
-    segment_index_in_path: usize,
+    resolved_target_index: usize,
     event: &Event,
     phase: ListenerPhase,
     timeline_window: Option<&Window>,
     legacy_output_did_listeners_throw: Option<&Cell<bool>>,
-    can_gc: CanGc,
 ) {
     // Step 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
     // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
     event.target.set(
-        event.path.borrow()[..segment_index_in_path + 1]
-            .iter()
-            .rev()
-            .flat_map(|segment| segment.shadow_adjusted_target.clone())
-            .next()
+        event.path.borrow()[resolved_target_index]
+            .shadow_adjusted_target
             .as_deref(),
     );
 
@@ -1303,7 +1350,7 @@ fn invoke(
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    let listeners = segment.invocation_target.get_listeners_for(&event.type_());
+    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1311,13 +1358,13 @@ fn invoke(
     // Step 8. Let found be the result of running inner invoke with event, listeners, phase,
     // invocationTargetInShadowTree, and legacyOutputDidListenersThrowFlag if given.
     let found = inner_invoke(
+        cx,
         event,
         &listeners,
         phase,
         invocation_target_in_shadow_tree,
         timeline_window,
         legacy_output_did_listeners_throw,
-        can_gc,
     );
 
     // Step 9. If found is false and event’s isTrusted attribute is true:
@@ -1341,13 +1388,13 @@ fn invoke(
         // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,
         // and legacyOutputDidListenersThrowFlag if given.
         inner_invoke(
+            cx,
             event,
             &listeners,
             phase,
             invocation_target_in_shadow_tree,
             timeline_window,
             legacy_output_did_listeners_throw,
-            can_gc,
         );
 
         // Step 9.4 Set event’s type attribute value to originalEventType.
@@ -1357,13 +1404,13 @@ fn invoke(
 
 /// <https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke>
 fn inner_invoke(
+    cx: &mut JSContext,
     event: &Event,
     listeners: &EventListeners,
     phase: ListenerPhase,
     invocation_target_in_shadow_tree: bool,
-    timeline_window: Option<&Window>,
+    _timeline_window: Option<&Window>,
     legacy_output_did_listeners_throw: Option<&Cell<bool>>,
-    can_gc: CanGc,
 ) -> bool {
     // Step 1. Let found be false.
     let mut found = false;
@@ -1395,11 +1442,11 @@ fn inner_invoke(
             event_target.remove_listener(&event.type_(), listener);
         }
 
-        let Some(compiled_listener) =
-            listener
-                .borrow()
-                .get_compiled_listener(&event_target, &event.type_(), can_gc)
-        else {
+        rooted!(&in(cx) let compiled_listener = listener
+            .borrow()
+            .get_compiled_listener(cx, &event_target, &event.type_())
+        );
+        let Some(compiled_listener) = &*compiled_listener else {
             continue;
         };
 
@@ -1429,16 +1476,17 @@ fn inner_invoke(
         //     Step 2.10.1 Report exception for listener’s callback’s corresponding JavaScript object’s
         //     associated realm’s global object.
         //     Step 2.10.2 Set legacyOutputDidListenersThrowFlag if given.
+        #[cfg(feature = "devtools")]
         let marker = TimelineMarker::start("DOMEvent".to_owned());
         if compiled_listener
-            .call_or_handle_event(&event_target, event, ExceptionHandling::Report, can_gc)
-            .is_err()
+            .call_or_handle_event(cx, &event_target, event, ExceptionHandling::Report)
+            .is_err() &&
+            let Some(flag) = legacy_output_did_listeners_throw
         {
-            if let Some(flag) = legacy_output_did_listeners_throw {
-                flag.set(true);
-            }
+            flag.set(true);
         }
-        if let Some(window) = timeline_window {
+        #[cfg(feature = "devtools")]
+        if let Some(window) = _timeline_window {
             window.emit_timeline_marker(marker.end());
         }
 
@@ -1458,4 +1506,22 @@ fn inner_invoke(
 
     // Step 3.
     found
+}
+
+impl DomEventTrait<crate::DomTypeHolder> for Event {
+    fn new_inherited() -> Self {
+        Event::new_inherited()
+    }
+
+    fn init_event(&self, type_: style::Atom, bubbles: bool, cancelable: bool) {
+        Event::init_event(self, type_, bubbles, cancelable);
+    }
+
+    fn IsTrusted(&self) -> bool {
+        script_bindings::codegen::GenericBindings::EventBinding::EventMethods::<crate::DomTypeHolder>::IsTrusted(self)
+    }
+
+    fn fire(&self, cx: &mut js::context::JSContext, target: &EventTarget) {
+        Event::fire(self, cx, target);
+    }
 }

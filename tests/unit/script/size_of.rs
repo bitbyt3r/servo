@@ -29,11 +29,15 @@ macro_rules! sizeof_checker (
 );
 
 // Update the sizes here
-sizeof_checker!(size_event_target, EventTarget, 56);
-sizeof_checker!(size_node, Node, 160);
-sizeof_checker!(size_element, Element, 352);
-sizeof_checker!(size_htmlelement, HTMLElement, 368);
-sizeof_checker!(size_div, HTMLDivElement, 368);
-sizeof_checker!(size_span, HTMLSpanElement, 368);
-sizeof_checker!(size_text, Text, 192);
-sizeof_checker!(size_characterdata, CharacterData, 192);
+sizeof_checker!(size_event_target, EventTarget, 32);
+sizeof_checker!(size_node, Node, 136);
+sizeof_checker!(size_element, Element, 288);
+sizeof_checker!(size_htmlelement, HTMLElement, 304);
+sizeof_checker!(size_div, HTMLDivElement, 304);
+sizeof_checker!(size_span, HTMLSpanElement, 304);
+sizeof_checker!(size_htmlscript, HTMLScriptElement, 456);
+sizeof_checker!(size_htmlimage, HTMLImageElement, 536);
+sizeof_checker!(size_htmlvideo, HTMLVideoElement, 1168);
+sizeof_checker!(size_text, Text, 168);
+sizeof_checker!(size_characterdata, CharacterData, 168);
+sizeof_checker!(size_contentattributedata, ContentAttributeData, 72);

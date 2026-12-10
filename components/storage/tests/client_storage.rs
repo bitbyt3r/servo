@@ -2,38 +2,38 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::path::PathBuf;
-
 use rusqlite::Connection;
-use servo_base::generic_channel::{self, GenericCallback};
-use servo_base::id::{BrowsingContextId, PipelineNamespace, PipelineNamespaceId, WebViewId};
+use servo_base::generic_channel;
+use servo_base::generic_channel::GenericCallback;
+use servo_base::id::{
+    BrowsingContextId, PIPELINE_NAMESPACE, PipelineNamespace, PipelineNamespaceId, WebViewId,
+};
 use servo_url::ServoUrl;
-use storage::ClientStorageThreadFactory;
+use storage::{ClientStorageThreadFactory, DataDirectory};
 use storage_traits::client_storage::{
     ClientStorageThreadHandle, ClientStorageThreadMessage, StorageIdentifier, StorageProxyMap,
     StorageType,
 };
 
 fn install_test_namespace() {
-    PipelineNamespace::install(PipelineNamespaceId(1));
+    if PIPELINE_NAMESPACE.get().is_none() {
+        PipelineNamespace::install(PipelineNamespaceId(1));
+    }
 }
 
-fn registry_db_path(tmp_dir: &tempfile::TempDir) -> PathBuf {
-    tmp_dir
-        .path()
-        .join("clientstorage")
-        .join("default_v1")
-        .join("reg.sqlite")
-}
-
-fn open_registry(tmp_dir: &tempfile::TempDir) -> Connection {
-    Connection::open(registry_db_path(tmp_dir)).expect("Registry database should exist")
+fn open_registry(storage_directory: &DataDirectory) -> Connection {
+    Connection::open(
+        storage_directory
+            .subdirectory("client-storage-v1")
+            .join("reg.sqlite"),
+    )
+    .expect("Registry database should exist")
 }
 
 fn obtain_bottle_map(
     handle: &ClientStorageThreadHandle,
     storage_type: StorageType,
-    webview: WebViewId,
+    webview: Option<WebViewId>,
     storage_identifier: StorageIdentifier,
     origin: servo_url::ImmutableOrigin,
 ) -> StorageProxyMap {
@@ -46,7 +46,8 @@ fn obtain_bottle_map(
 
 #[test]
 fn test_exit() {
-    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(None, false);
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
 
     let (sender, receiver) = generic_channel::channel().unwrap();
     handle
@@ -62,9 +63,8 @@ fn test_exit() {
 #[test]
 fn test_workflow() {
     install_test_namespace();
-    let tmp_dir = tempfile::tempdir().unwrap();
-    let handle: ClientStorageThreadHandle =
-        ClientStorageThreadFactory::new(Some(tmp_dir.path().to_path_buf()), false);
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
 
     let url = ServoUrl::parse("https://example.com").unwrap();
 
@@ -72,7 +72,7 @@ fn test_workflow() {
     let storage_proxy_map = handle
         .obtain_a_storage_bottle_map(
             StorageType::Local,
-            WebViewId::new(servo_base::id::TEST_PAINTER_ID),
+            Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID)),
             StorageIdentifier::IndexedDB,
             url.origin(),
         )
@@ -82,18 +82,21 @@ fn test_workflow() {
 
     // Create a db.
     let receiver = handle.create_database(storage_proxy_map.bottle_id, "test1".to_string());
-    let path = receiver.recv().unwrap().expect("Path should be created");
+    let (path, created) = receiver.recv().unwrap().expect("Path should be created");
+    assert!(created);
 
     assert!(std::fs::read_dir(path.clone()).is_ok());
 
     // Create another db with the same name.
     let receiver = handle.create_database(storage_proxy_map.bottle_id, "test1".to_string());
-    assert!(receiver.recv().unwrap().is_err());
+    let (path, created) = receiver.recv().unwrap().expect("Path should be created");
+    assert!(!created);
 
     // Create another db with a different same.
     let receiver = handle.create_database(storage_proxy_map.bottle_id, "test2".to_string());
-    let yet_another_path = receiver.recv().unwrap().expect("Path should be created");
+    let (yet_another_path, created) = receiver.recv().unwrap().expect("Path should be created");
     assert_ne!(path, yet_another_path);
+    assert!(created);
 
     // Delete the dbs.
     let receiver = handle.delete_database(storage_proxy_map.bottle_id, "test1".to_string());
@@ -107,7 +110,7 @@ fn test_workflow() {
     let second_proxy_map = handle
         .obtain_a_storage_bottle_map(
             StorageType::Local,
-            WebViewId::new(servo_base::id::TEST_PAINTER_ID),
+            Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID)),
             StorageIdentifier::IndexedDB,
             url.origin(),
         )
@@ -126,12 +129,11 @@ fn test_workflow() {
 #[test]
 fn test_repeated_local_obtain_reuses_same_logical_rows() {
     install_test_namespace();
-    let tmp_dir = tempfile::tempdir().unwrap();
-    let handle: ClientStorageThreadHandle =
-        ClientStorageThreadFactory::new(Some(tmp_dir.path().to_path_buf()), false);
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
 
     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
-    let webview = WebViewId::new(servo_base::id::TEST_PAINTER_ID);
+    let webview = Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID));
 
     let first = obtain_bottle_map(
         &handle,
@@ -150,7 +152,7 @@ fn test_repeated_local_obtain_reuses_same_logical_rows() {
 
     assert_eq!(first.bottle_id, second.bottle_id);
 
-    let registry = open_registry(&tmp_dir);
+    let registry = open_registry(&storage_directory);
     let local_shed_count: i64 = registry
         .query_row(
             "SELECT COUNT(*) FROM sheds WHERE storage_type = 'local' AND browsing_context IS NULL;",
@@ -161,7 +163,7 @@ fn test_repeated_local_obtain_reuses_same_logical_rows() {
     let shelf_count: i64 = registry
         .query_row(
             "SELECT COUNT(*) FROM shelves WHERE origin = ?1;",
-            [origin.ascii_serialization()],
+            [origin.ascii_serialization().into_owned()],
             |row| row.get(0),
         )
         .unwrap();
@@ -181,13 +183,12 @@ fn test_repeated_local_obtain_reuses_same_logical_rows() {
 #[test]
 fn test_repeated_session_obtain_reuses_same_logical_rows() {
     install_test_namespace();
-    let tmp_dir = tempfile::tempdir().unwrap();
-    let handle: ClientStorageThreadHandle =
-        ClientStorageThreadFactory::new(Some(tmp_dir.path().to_path_buf()), false);
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
 
     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
-    let webview = WebViewId::new(servo_base::id::TEST_PAINTER_ID);
-    let browsing_context = Into::<BrowsingContextId>::into(webview).to_string();
+    let webview = Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID));
+    let browsing_context = Into::<BrowsingContextId>::into(webview.clone().unwrap()).to_string();
 
     let first = obtain_bottle_map(
         &handle,
@@ -206,7 +207,7 @@ fn test_repeated_session_obtain_reuses_same_logical_rows() {
 
     assert_eq!(first.bottle_id, second.bottle_id);
 
-    let registry = open_registry(&tmp_dir);
+    let registry = open_registry(&storage_directory);
     let session_shed_count: i64 = registry
         .query_row(
             "SELECT COUNT(*) FROM sheds WHERE storage_type = 'session' AND browsing_context = ?1;",
@@ -217,7 +218,7 @@ fn test_repeated_session_obtain_reuses_same_logical_rows() {
     let shelf_count: i64 = registry
         .query_row(
             "SELECT COUNT(*) FROM shelves WHERE origin = ?1;",
-            [origin.ascii_serialization()],
+            [origin.ascii_serialization().into_owned()],
             |row| row.get(0),
         )
         .unwrap();
@@ -237,16 +238,15 @@ fn test_repeated_session_obtain_reuses_same_logical_rows() {
 #[test]
 fn test_local_persistence_and_estimate() {
     install_test_namespace();
-    let tmp_dir = tempfile::tempdir().unwrap();
-    let handle: ClientStorageThreadHandle =
-        ClientStorageThreadFactory::new(Some(tmp_dir.path().to_path_buf()), false);
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
 
     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
     let webview = WebViewId::new(servo_base::id::TEST_PAINTER_ID);
     let storage_proxy_map = obtain_bottle_map(
         &handle,
         StorageType::Local,
-        webview,
+        Some(webview),
         StorageIdentifier::IndexedDB,
         origin.clone(),
     );
@@ -271,7 +271,7 @@ fn test_local_persistence_and_estimate() {
     handle.persisted(origin.clone(), cb).unwrap();
     assert!(rx.recv().unwrap().unwrap());
 
-    let path = handle
+    let (path, _created) = handle
         .create_database(storage_proxy_map.bottle_id, "estimate".to_string())
         .recv()
         .unwrap()
@@ -289,9 +289,8 @@ fn test_local_persistence_and_estimate() {
 #[test]
 fn test_storage_manager_operations_fail_for_opaque_origins() {
     install_test_namespace();
-    let tmp_dir = tempfile::tempdir().unwrap();
-    let handle: ClientStorageThreadHandle =
-        ClientStorageThreadFactory::new(Some(tmp_dir.path().to_path_buf()), false);
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
 
     let origin = ServoUrl::parse("data:text/plain,hello").unwrap().origin();
 

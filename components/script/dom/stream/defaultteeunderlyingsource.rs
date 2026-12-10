@@ -6,19 +6,21 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
-use js::jsapi::{HandleValueArray, Heap, NewArrayObject, Value};
-use js::jsval::{ObjectValue, UndefinedValue};
+use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
+use js::jsapi::{Heap, Value};
+use js::jsval::UndefinedValue;
 use js::rust::HandleValue as SafeHandleValue;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::error::Error;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::stream::defaultteereadrequest::DefaultTeeReadRequest;
 use crate::dom::stream::readablestreamdefaultreader::ReadRequest;
 use crate::dom::types::{ReadableStream, ReadableStreamDefaultReader};
-use crate::script_runtime::CanGc;
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum DefaultTeeCancelAlgorithm {
@@ -45,20 +47,18 @@ pub(crate) struct DefaultTeeUnderlyingSource {
     #[conditional_malloc_size_of]
     clone_for_branch_2: Rc<Cell<bool>>,
     #[ignore_malloc_size_of = "mozjs"]
-    #[expect(clippy::redundant_allocation)]
-    reason_1: Rc<Box<Heap<Value>>>,
+    reason_1: Rc<Heap<Value>>,
     #[ignore_malloc_size_of = "mozjs"]
-    #[expect(clippy::redundant_allocation)]
-    reason_2: Rc<Box<Heap<Value>>>,
-    #[conditional_malloc_size_of]
-    cancel_promise: Rc<Promise>,
+    reason_2: Rc<Heap<Value>>,
+    cancel_promise: TracedPromise,
     tee_cancel_algorithm: DefaultTeeCancelAlgorithm,
 }
 
 impl DefaultTeeUnderlyingSource {
     #[expect(clippy::too_many_arguments)]
-    #[expect(clippy::redundant_allocation)]
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
+        cx: &mut JSContext,
         reader: &ReadableStreamDefaultReader,
         stream: &ReadableStream,
         reading: Rc<Cell<bool>>,
@@ -66,13 +66,13 @@ impl DefaultTeeUnderlyingSource {
         canceled_1: Rc<Cell<bool>>,
         canceled_2: Rc<Cell<bool>>,
         clone_for_branch_2: Rc<Cell<bool>>,
-        reason_1: Rc<Box<Heap<Value>>>,
-        reason_2: Rc<Box<Heap<Value>>>,
-        cancel_promise: Rc<Promise>,
+        reason_1: Rc<Heap<Value>>,
+        reason_2: Rc<Heap<Value>>,
+        cancel_promise: &RootedPromise,
         tee_cancel_algorithm: DefaultTeeCancelAlgorithm,
-        can_gc: CanGc,
     ) -> DomRoot<DefaultTeeUnderlyingSource> {
         reflect_dom_object(
+            cx,
             Box::new(DefaultTeeUnderlyingSource {
                 reflector_: Reflector::new(),
                 reader: Dom::from_ref(reader),
@@ -86,11 +86,10 @@ impl DefaultTeeUnderlyingSource {
                 clone_for_branch_2,
                 reason_1,
                 reason_2,
-                cancel_promise,
+                cancel_promise: cancel_promise.to_traced(),
                 tee_cancel_algorithm,
             }),
             &*stream.global(),
-            can_gc,
         )
     }
 
@@ -104,15 +103,13 @@ impl DefaultTeeUnderlyingSource {
 
     /// <https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaulttee>
     /// Let pullAlgorithm be the following steps:
-    pub(crate) fn pull_algorithm(&self, can_gc: CanGc) -> Rc<Promise> {
-        let cx = GlobalScope::get_cx();
+    pub(crate) fn pull_algorithm(&self, cx: &mut js::context::JSContext) -> RootedPromise {
         // If reading is true,
         if self.reading.get() {
             // Set readAgain to true.
             self.read_again.set(true);
             // Return a promise resolved with undefined.
-            rooted!(in(*cx) let mut rval = UndefinedValue());
-            return Promise::new_resolved(&self.stream.global(), cx, rval.handle(), can_gc);
+            return Promise::new_resolved(cx, &self.stream.global(), ());
         }
 
         // Set reading to true.
@@ -120,6 +117,7 @@ impl DefaultTeeUnderlyingSource {
 
         // Let readRequest be a read request with the following items:
         let tee_read_request = DefaultTeeReadRequest::new(
+            cx,
             &self.stream,
             &self.branch_1.get().expect("Branch 1 should be set."),
             &self.branch_2.get().expect("Branch 2 should be set."),
@@ -128,22 +126,20 @@ impl DefaultTeeUnderlyingSource {
             self.canceled_1.clone(),
             self.canceled_2.clone(),
             self.clone_for_branch_2.clone(),
-            self.cancel_promise.clone(),
+            &self.cancel_promise.root(cx),
             self,
-            can_gc,
         );
 
         // Rooting: the tee read request is rooted above.
-        let read_request = ReadRequest::DefaultTee {
+        rooted!(&in(cx) let read_request = ReadRequest::DefaultTee {
             tee_read_request: Dom::from_ref(&tee_read_request),
-        };
+        });
 
         // Perform ! ReadableStreamDefaultReaderRead(reader, readRequest).
-        self.reader.read(cx, &read_request, can_gc);
+        self.reader.read(cx, &read_request);
 
         // Return a promise resolved with undefined.
-        rooted!(in(*cx) let mut rval = UndefinedValue());
-        Promise::new_resolved(&self.stream.global(), cx, rval.handle(), can_gc)
+        Promise::new_resolved(cx, &self.stream.global(), ())
     }
 
     /// <https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaulttee>
@@ -155,7 +151,7 @@ impl DefaultTeeUnderlyingSource {
         cx: &mut js::context::JSContext,
         global: &GlobalScope,
         reason: SafeHandleValue,
-    ) -> Option<Result<Rc<Promise>, Error>> {
+    ) -> Option<Result<RootedPromise, Error>> {
         match self.tee_cancel_algorithm {
             DefaultTeeCancelAlgorithm::Cancel1Algorithm => {
                 // Set canceled_1 to true.
@@ -169,7 +165,7 @@ impl DefaultTeeUnderlyingSource {
                     self.resolve_cancel_promise(cx, global);
                 }
                 // Return cancelPromise.
-                Some(Ok(self.cancel_promise.clone()))
+                Some(Ok(self.cancel_promise.root(cx)))
             },
             DefaultTeeCancelAlgorithm::Cancel2Algorithm => {
                 // Set canceled_2 to true.
@@ -183,27 +179,24 @@ impl DefaultTeeUnderlyingSource {
                     self.resolve_cancel_promise(cx, global);
                 }
                 // Return cancelPromise.
-                Some(Ok(self.cancel_promise.clone()))
+                Some(Ok(self.cancel_promise.root(cx)))
             },
         }
     }
 
-    #[expect(unsafe_code)]
     fn resolve_cancel_promise(&self, cx: &mut js::context::JSContext, global: &GlobalScope) {
         // Let compositeReason be ! CreateArrayFromList(« reason_1, reason_2 »).
         rooted_vec!(let mut reasons_values);
         reasons_values.push(self.reason_1.get());
         reasons_values.push(self.reason_2.get());
 
-        let reasons_values_array = HandleValueArray::from(&reasons_values);
-        rooted!(&in(cx) let reasons = unsafe { NewArrayObject(cx.raw_cx(), &reasons_values_array) });
-        rooted!(&in(cx) let reasons_value = ObjectValue(reasons.get()));
+        rooted!(&in(cx) let mut reasons_value = UndefinedValue());
+        reasons_values.to_jsval(cx, reasons_value.handle_mut());
 
         // Let cancelResult be ! ReadableStreamCancel(stream, compositeReason).
         let cancel_result = self.stream.cancel(cx, global, reasons_value.handle());
 
         // Resolve cancelPromise with cancelResult.
-        self.cancel_promise
-            .resolve_native(&cancel_result, CanGc::from_cx(cx));
+        self.cancel_promise.resolve_native(cx, &cancel_result);
     }
 }

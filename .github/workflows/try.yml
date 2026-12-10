@@ -7,9 +7,9 @@ on:
     inputs:
       profile:
         required: false
-        default: "release"
+        default: "checked-release"
         type: choice
-        options: ["release", "debug", "production"]
+        options: ["checked-release", "release", "debug", "production"]
       build-args:
         default: ""
         required: false
@@ -24,6 +24,9 @@ on:
       unit-tests:
         required: false
         type: boolean
+      devtools-tests:
+        required: false
+        type: boolean
       bencher:
         required: false
         type: boolean
@@ -31,11 +34,12 @@ on:
 jobs:
   decision:
     name: Generate Try Configuration
+    if: github.repository == 'servo/servo'
     runs-on: ubuntu-22.04
     outputs:
       configuration: ${{ steps.configuration.outputs.result }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 1
           sparse-checkout: |
@@ -98,8 +102,20 @@ jobs:
             return configuration;
 
   build:
+    if: github.repository == 'servo/servo'
     needs: ["decision"]
     name: ${{ matrix.name }}
+    permissions:
+      contents: read
+      attestations: read
+      # TODO: This is used by our runner-selection job to delete temporary artifacts.
+      # We should find a nother way to handle that to avoid needing to hand-out this
+      # permission.
+      actions: write
+      # The following two are used by the code that uploads a comment and check run
+      # when processing WPT results.
+      checks: write
+      pull-requests: write
     strategy:
       fail-fast: ${{ fromJson(needs.decision.outputs.configuration).fail_fast }}
       matrix:
@@ -112,17 +128,19 @@ jobs:
       wpt: ${{ matrix.wpt }}
       profile: ${{ matrix.profile }}
       unit-tests: ${{ matrix.unit_tests }}
+      devtools-tests: ${{ matrix.devtools_tests }}
       build-libservo: ${{ matrix.build_libservo }}
       build-args: ${{ matrix.build_args }}
       wpt-args: ${{ matrix.wpt_args }}
       number-of-wpt-chunks: ${{ matrix.number_of_wpt_chunks }}
       bencher: ${{ matrix.bencher }}
       coverage: ${{ matrix.coverage }}
+      capi: ${{ matrix.capi }}
 
   build-result:
     name: Result
     runs-on: ubuntu-latest
-    if: always()
+    if: ${{ github.repository == 'servo/servo' && (always()) }}
     # `needs: "build"` is necessary to detect cancellation.
     needs: [ "decision", "build" ]
     steps:

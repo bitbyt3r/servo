@@ -11,7 +11,7 @@ on:
 jobs:
   linux:
     # This job is only useful when run on upstream servo.
-    if: github.repository == 'servo/servo' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.repository == 'servo/servo' && (github.repository == 'servo/servo' || github.event_name == 'workflow_dispatch') }}
     name: Linux
     uses: ./.github/workflows/linux.yml
     with:
@@ -21,29 +21,22 @@ jobs:
 
   sync:
     # This job is only useful when run on upstream servo.
-    if: github.repository == 'servo/servo' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.repository == 'servo/servo' && (github.repository == 'servo/servo' || github.event_name == 'workflow_dispatch') }}
     name: Synchronize WPT Nightly
     runs-on: ubuntu-22.04
     needs:
       - "linux"
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
           name: wpt-full-logs-linux
-      - name: Setup Python
-        uses: ./.github/actions/setup-python
-      - name: Change Mirror Priorities
-        uses: ./.github/actions/apt-mirrors
-      - name: Prep environment
-        run: |
-          sudo apt update
-          ./mach bootstrap --yes --skip-lints --skip-nextest
+      - uses: $/.github/actions/setup-ci
       - name: Add upstream remote
         run: |
           git config --local user.email "ghbot+wpt-sync@servo.org"
-          git config --local user.name "WPT Sync Bot"
+          git config --local user.name "Servo WPT Sync"
           git remote add upstream https://github.com/servo/servo.git
           git fetch --unshallow upstream
       - name: Fetch upstream changes before syncing
@@ -54,7 +47,7 @@ jobs:
           export CURRENT_DATE=$(date +"%d-%m-%Y")
           echo $CURRENT_DATE
           echo "CURRENT_DATE=$CURRENT_DATE" >> $GITHUB_ENV
-          ./mach update-wpt linux/raw/*.log
+          ./mach update-wpt --full linux/raw/*.log
           git add tests/wpt/meta
           uv lock
           git commit -a --amend -s --no-edit

@@ -17,9 +17,43 @@ crate-type = ["rlib"]
 
 [features]
 # Note: Servoshell does not use the default features of servo, so you also
-# need to add features that should be default to ports/servoshell/Cargo.toml
-default = ["baked-in-resources", "clipboard", "js_jit"]
+# need to add feature-groups that should be default to ports/servoshell/Cargo.toml
+default = ["aws-lc-rs", "bundled", "clipboard", "default_tooling", "js_jit", "multiprocess", "harfrust"]
+
+## Convenience feature groups, to select multiple related features for a sensible
+#  configuration with `--no-default-features` build
+#
+# A convenience feature to enable all default web features servo has.
+default_web_features = [
+    "brotli-compression-stream",
+    "clipboard",
+    "geolocation",
+    "subtlecrypto",
+    "webgpu",
+    "webgl",
+    "webxr",
+]
+default_tooling = ["devtools"]
+
+# Use aws-lc-rs as the cryptography provider for RusTLS.
+# If the embedder wants to use a different provider,
+# you need to initialize it yourself before initializing Servo, like this:
+# `rustls::crypto::aws_lc_rs::default_provider().install_default()`
+aws-lc-rs = ["net/aws-lc-rs"]
+
+# Bundle required resources in the binary.
+bundled = ["baked-in-resources", "bundled_freetype"]
+
+# Individual features below this line.
 background_hang_monitor = ["servo-background-hang-monitor/sampler"]
+
+# Allow brotli to be used for compression and decompression in TransportStream JavaScript API
+brotli-compression-stream = ["script/brotli-compression-stream"]
+
+# Shaping backends
+harfrust = ["fonts/harfrust"]
+harfbuzz = ["fonts/harfbuzz"]
+
 # This is slightly magical, but this will also work on ohos, where `servo-default-resource` is not added,
 # which makes `baked-in-resources a no-op (as intended) on ohos (and perhaps other platforms in the future).
 baked-in-resources = ["dep:servo-default-resources"]
@@ -31,27 +65,42 @@ bluetooth = [
     "script/bluetooth",
     "script_traits/bluetooth",
 ]
-clipboard = ["dep:arboard"]
+bundled_freetype = ["fonts/bundled_freetype"]
+clipboard = ["dep:arboard", "dep:ohos-pasteboard"]
 crown = ["script/crown"]
 debugmozjs = ["script/debugmozjs"]
+devtools = [
+    "dep:devtools",
+    "dep:devtools_traits",
+    "net/devtools",
+    "script/devtools",
+    "servo-constellation/devtools",
+]
 dynamic_freetype = ["webrender/dynamic_freetype"]
 gamepad = [
     "script/gamepad",
     "servo-constellation/gamepad",
     "embedder_traits/gamepad",
 ]
+geolocation = ["dep:futures", "dep:zbus"]
 jitspew = ["script/jitspew"]
 js_backtrace = ["script/js_backtrace"]
 js_jit = ["script/js_jit"]
-media-gstreamer = ["servo-media-gstreamer", "gstreamer"]
+# The `dep:` prefixes here mean that these do nothing on Android and OHOS, where these
+# dependencies aren't declared.
+media-gstreamer = ["dep:servo-media-gstreamer", "dep:gstreamer"]
+
+# Allows multiprocess and ipc mode. If enabled this still needs the correct preference flags to use multi process mode.
+multiprocess = ["servo-base/multiprocess", "servo-constellation/multiprocess"]
+
 native-bluetooth = ["servo-bluetooth/native-bluetooth"]
-no-wgl = ["mozangle/egl", "mozangle/build_dlls", "surfman/sm-angle-default", "paint_api/no-wgl"]
+no-wgl = ["dep:mozangle", "mozangle/egl", "mozangle/build_dlls", "surfman/sm-angle-default", "paint_api/no-wgl"]
 profilemozjs = ["script/profilemozjs"]
-refcell_backtrace = ["script/refcell_backtrace"]
 testbinding = ["script/testbinding"]
 tracing = [
     "dep:tracing",
     "paint/tracing",
+    "paint_api/tracing",
     "servo-constellation/tracing",
     "fonts/tracing",
     "layout/tracing",
@@ -59,11 +108,22 @@ tracing = [
     "script/tracing",
     "net/tracing",
 ]
-vello = ["servo-constellation/vello"]
+
+## Enable SubtleCrypto in the WebCrypto API (<https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API>)
+## Without this feature only the core `Crypto` Object is available.
+subtlecrypto = ["script/subtlecrypto", "servo-constellation-traits/subtlecrypto"]
 webgl_backtrace = [
     "script/webgl_backtrace",
     "webgl/webgl_backtrace",
     "servo-canvas-traits/webgl_backtrace",
+]
+webgl = [
+    "dep:webgl",
+    "paint/webgl",
+    "script/webgl",
+    "script_traits/webgl",
+    "servo-constellation/webgl",
+    "servo-constellation-traits/webgl",
 ]
 webgpu = [
     "dep:webgpu",
@@ -73,6 +133,7 @@ webgpu = [
     "servo-constellation-traits/webgpu",
 ]
 webxr = [
+    "webgl",
     "dep:webxr",
     "dep:webxr-api",
     "paint/webxr",
@@ -85,14 +146,13 @@ accesskit = { workspace = true }
 bitflags = { workspace = true }
 cookie = { workspace = true }
 crossbeam-channel = { workspace = true }
-devtools = { workspace = true }
-devtools_traits = { workspace = true }
+devtools = { workspace = true, optional = true }
+devtools_traits = { workspace = true, optional = true }
 dpi = { workspace = true }
 embedder_traits = { workspace = true }
 env_logger = { workspace = true }
 euclid = { workspace = true }
 fonts = { workspace = true }
-gstreamer = { workspace = true, optional = true }
 http = { workspace = true }
 image = { workspace = true }
 ipc-channel = { workspace = true }
@@ -101,7 +161,7 @@ layout = { workspace = true }
 layout_api = { workspace = true }
 log = { workspace = true }
 media = { workspace = true }
-mozangle = { workspace = true }
+mozangle = { workspace = true, optional = true }
 net = { workspace = true }
 net_traits = { workspace = true }
 paint = { workspace = true }
@@ -124,7 +184,6 @@ servo-constellation-traits = { workspace = true }
 servo-geometry = { workspace = true }
 servo-media = { workspace = true }
 servo-media-dummy = { workspace = true }
-servo-media-gstreamer = { workspace = true, optional = true }
 servo-tracing = { workspace = true }
 servo-url = { workspace = true }
 servo-wakelock = { workspace = true }
@@ -136,7 +195,7 @@ surfman = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, optional = true }
 url = { workspace = true }
-webgl = { workspace = true, default-features = false }
+webgl = { workspace = true, default-features = false, optional = true }
 webgpu = { workspace = true, optional = true }
 webrender = { workspace = true }
 webrender_api = { workspace = true }
@@ -153,30 +212,45 @@ webxr = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
 arboard = { workspace = true, optional = true }
-webxr = { workspace = true, features = ["glwindow", "headless"] }
+gstreamer = { workspace = true, optional = true }
+servo-media-gstreamer = { workspace = true, optional = true }
+webxr = { workspace = true, optional = true, features = ["glwindow", "headless"] }
 
-[target.'cfg(all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64")))'.dependencies]
-gaol = "0.2.1"
+[target.'cfg(all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64")))'.dependencies]
+gaol = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-webxr = { workspace = true, features = ["glwindow", "headless", "openxr-api"] }
+webxr = { workspace = true, optional = true, features = ["glwindow", "headless", "openxr-api"] }
+
+# Used for the geoclue support on Linux
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+zbus = { workspace = true, optional = true }
+futures = { workspace = true, features = ["async-await", "std"], optional = true }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 servo-media-ohos = { workspace = true }
+ohos-pasteboard = { workspace = true, optional = true }
 
 [dev-dependencies]
-accesskit_consumer = "0.35.0"
+accesskit_consumer = { workspace = true }
+content-security-policy = { workspace = true }
+gleam = { workspace = true }
+glow = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 itertools = { workspace = true }
 net = { workspace = true, features = ["test-util"] }
-rustls = { version = "0.23", default-features = false }
+rustls = { workspace = true, default-features = false }
 # This must always be a path dependency, we don't want to add a dependency on a
 # crates.io version of ourselves - we want to enable a feature of ourselves.
-servo = { path = ".", features = ["tracing"] }
+servo = { path = ".", features = ["testbinding", "tracing", "webgl"] }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 winit = { workspace = true }
+
+[lints]
+workspace = true
 
 [[test]]
 name = "multiprocess"

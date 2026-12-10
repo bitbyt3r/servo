@@ -1,5 +1,5 @@
 // META: title=test WebNN `dequantization -> operators -> quantization` subgraph
-// META: global=window,worker
+// META: global=window
 // META: variant=?cpu
 // META: variant=?gpu
 // META: variant=?npu
@@ -4000,6 +4000,126 @@ const subgraphTests = [
             1.7154645919799805, -0.3430929183959961, -7.89113712310791,
           ],
           'descriptor': {shape: [2, 3], dataType: 'float32'}
+        }
+      }
+    }
+  },
+  {
+    'name': 'dequantizeLinear float16 output as graph output and prelu slope',
+    'graph': {
+      'inputs': {
+        'preluInput': {
+          'data': [
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+          ],
+          'descriptor': {shape: [16], dataType: 'float16'},
+          'constant': false
+        },
+        'dequantizeLinearInput': {
+          'data': [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7],
+          'descriptor': {shape: [16], dataType: 'int8'},
+          'constant': false
+        },
+        'dequantizeLinearScale': {
+          'data': [1],
+          'descriptor': {shape: [1], dataType: 'float16'},
+          'constant': true
+        },
+        'dequantizeLinearZeroPoint': {
+          'data': [0],
+          'descriptor': {shape: [1], dataType: 'int8'},
+          'constant': true
+        }
+      },
+      'operators': [
+        {
+          'name': 'dequantizeLinear',
+          'arguments': [
+            {'input': 'dequantizeLinearInput'},
+            {'scale': 'dequantizeLinearScale'},
+            {'zeroPoint': 'dequantizeLinearZeroPoint'}
+          ],
+          'outputs': 'dequantizeLinearOutput'
+        },
+        {
+          'name': 'prelu',
+          'arguments': [
+            {'input': 'preluInput'}, {'slope': 'dequantizeLinearOutput'}
+          ],
+          'outputs': 'preluOutput'
+        }
+      ],
+      'expectedOutputs': {
+        'dequantizeLinearOutput': {
+          'data': [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7],
+          'descriptor': {shape: [16], dataType: 'float16'}
+        },
+        'preluOutput': {
+          'data': [8, 7, 6, 5, 4, 3, 2, 1, 0, -1, -2, -3, -4, -5, -6, -7],
+          'descriptor': {shape: [16], dataType: 'float16'}
+        }
+      }
+    }
+  },
+  {
+    'name': 'quantized element-wise logical lesserOrEqual with scale 1.0',
+    'graph': {
+      'inputs': {
+        'inputA': {
+          'data': [-3, 2, 5, 7],
+          'descriptor': {shape: [2, 2], dataType: 'int8'},
+          'constant': false
+        },
+        'inputB': {
+          'data': [-7, 2, 8, 7],
+          'descriptor': {shape: [2, 2], dataType: 'int8'},
+          'constant': true
+        },
+        'scale': {
+          'data': [1.0],
+          'descriptor': {shape: [1, 1], dataType: 'float32'},
+          'constant': true
+        },
+        'zeroPoint': {
+          'data': [0],
+          'descriptor': {shape: [1, 1], dataType: 'int8'},
+          'constant': true
+        },
+      },
+      'operators': [
+        {
+          'name': 'dequantizeLinear',
+          'arguments': [
+            {'input': 'inputA'},
+            {'scale': 'scale', 'zeroPoint': 'zeroPoint'}
+          ],
+          'outputs': 'dequantizedInputA'
+        },
+        {
+          'name': 'dequantizeLinear',
+          'arguments': [
+            {'input': 'inputB'},
+            {'scale': 'scale', 'zeroPoint': 'zeroPoint'}
+          ],
+          'outputs': 'dequantizedInputB'
+        },
+        {
+          'name': 'lesserOrEqual',
+          'arguments': [
+            {'inputA': 'dequantizedInputA'}, {'inputB': 'dequantizedInputB'}
+          ],
+          'outputs': 'lesserOrEqualOutput'
+        },
+        {
+          'name': 'cast',
+          'arguments': [{'input': 'lesserOrEqualOutput'}, {'type': 'int32'}],
+          'outputs': 'output'
+        },
+      ],
+      'expectedOutputs': {
+        'output': {
+          'data': [0, 1, 1, 1],
+          'descriptor': {shape: [2, 2], dataType: 'int32'}
         }
       }
     }

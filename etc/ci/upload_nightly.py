@@ -14,13 +14,13 @@ import hashlib
 import io
 import json
 import os
+import sys
+from datetime import datetime, timezone
 from os import path
-from datetime import datetime
 from typing import List, Optional
 
-import sys
-from github import Github, Auth  # pyrefly: ignore
 import boto3  # pyrefly: ignore
+from github import Auth, Github  # pyrefly: ignore
 
 
 def get_s3_secret(secret_from_environment: bool) -> tuple:
@@ -35,7 +35,7 @@ def get_s3_secret(secret_from_environment: bool) -> tuple:
 
 def nightly_filename(package: str, timestamp: datetime) -> str:
     return "{}-{}".format(
-        timestamp.isoformat() + "Z",  # The `Z` denotes UTC
+        timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),  # The `Z` denotes UTC
         path.basename(package),
     )
 
@@ -46,6 +46,8 @@ def map_platform(platform: str) -> str:
         return "aarch64-android"
     elif platform == "linux":
         return "x86_64-linux-gnu"
+    elif platform == "linux-arm64":
+        return "aarch64-linux-gnu"
     elif platform == "windows-msvc":
         return "x86_64-windows-msvc"
     elif platform == "mac":
@@ -122,7 +124,7 @@ def upload_to_s3(
 def upload_nightly(
     platform: str, secret_from_environment: bool, github_release_id: int | None, packages: List[str]
 ) -> int:
-    timestamp = datetime.utcnow().replace(microsecond=0)
+    timestamp = datetime.now(timezone.utc)
     for package in packages:
         # TODO: This if feels like it should not be necessary. Let's add a warning, and make this an
         # error later.

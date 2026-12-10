@@ -5,9 +5,10 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
-use servo_media::audio::node::{
-    AudioNodeInit, AudioNodeMessage, AudioScheduledSourceNodeMessage, OnEndedCallback,
+use servo_media::audio::audio_node::{
+    AudioNodeMessage, AudioScheduledSourceNodeMessage, OnEndedCallback,
 };
+use servo_media::audio::graph::NodeId;
 
 use crate::dom::audio::audionode::{AudioNode, UnwrappedAudioNodeOptions};
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
@@ -26,25 +27,24 @@ pub(crate) struct AudioScheduledSourceNode {
 }
 
 impl AudioScheduledSourceNode {
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new_inherited(
-        node_type: AudioNodeInit,
+        node_id: Option<NodeId>,
         context: &BaseAudioContext,
         options: UnwrappedAudioNodeOptions,
         number_of_inputs: u32,
         number_of_outputs: u32,
-    ) -> Fallible<AudioScheduledSourceNode> {
-        Ok(AudioScheduledSourceNode {
+    ) -> AudioScheduledSourceNode {
+        AudioScheduledSourceNode {
             node: AudioNode::new_inherited(
-                node_type,
+                node_id,
                 context,
                 options,
                 number_of_inputs,
                 number_of_outputs,
-            )?,
+            ),
             has_start: Cell::new(false),
             has_stop: Cell::new(false),
-        })
+        }
     }
 
     pub(crate) fn node(&self) -> &AudioNode {
@@ -67,7 +67,9 @@ impl AudioScheduledSourceNodeMethods<crate::DomTypeHolder> for AudioScheduledSou
         }
 
         if self.has_start.get() || self.has_stop.get() {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "Node has already been started".into(),
+            )));
         }
 
         let this = Trusted::new(self);
@@ -106,7 +108,9 @@ impl AudioScheduledSourceNodeMethods<crate::DomTypeHolder> for AudioScheduledSou
         }
 
         if !self.has_start.get() {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "Cannot stop a node that has not been started".into(),
+            )));
         }
         self.has_stop.set(true);
         self.node

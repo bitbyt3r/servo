@@ -9,9 +9,9 @@ macro_rules! make_message_handler(
             $node:ident: $handler:ident
          ),+
     ) => (
-        fn message_specific(&mut self, msg: $crate::node::AudioNodeMessage, sample_rate: f32) {
+        fn message_specific(&mut self, msg: $crate::audio_node::AudioNodeMessage, sample_rate: f32) {
             match msg {
-                $($crate::node::AudioNodeMessage::$node(m) => self.$handler(m, sample_rate)),+,
+                $($crate::audio_node::AudioNodeMessage::$node(m) => self.$handler(m, sample_rate)),+,
                 _ => (),
             }
         }
@@ -25,7 +25,8 @@ macro_rules! make_state_change(
             self.state.set(ProcessingState::$state);
             let (tx, rx) = mpsc::channel();
             let _ = self.sender.send(AudioRenderThreadMsg::$render_msg(tx));
-            rx.recv().unwrap()
+            // If the rendering thread is gone, report the state change as failed.
+            rx.recv().ok().flatten()
         }
     );
 );

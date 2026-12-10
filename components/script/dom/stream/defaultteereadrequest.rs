@@ -6,22 +6,23 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
-use js::realm::AutoRealm;
 use js::rust::HandleValue as SafeHandleValue;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::error::ErrorToJsval;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{RootedPromise, TracedPromise};
 use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeUnderlyingSource;
 use crate::dom::stream::readablestream::ReadableStream;
-use crate::microtask::{Microtask, MicrotaskRunnable};
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::CanGc;
+use crate::runtime::job_queue::MicrotaskRunnable;
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, expect(crown::unrooted_must_root))]
@@ -32,12 +33,9 @@ pub(crate) struct DefaultTeeReadRequestMicrotask {
 }
 
 impl MicrotaskRunnable for DefaultTeeReadRequestMicrotask {
-    fn handler(&self, cx: &mut js::context::JSContext) {
-        self.tee_read_request.chunk_steps(cx, &self.chunk);
-    }
-
-    fn enter_realm<'cx>(&self, cx: &'cx mut js::context::JSContext) -> AutoRealm<'cx> {
-        enter_auto_realm(cx, &*self.tee_read_request)
+    fn handler(&self, cx: &mut JSContext) {
+        let mut realm = enter_auto_realm(cx, &*self.tee_read_request);
+        self.tee_read_request.chunk_steps(&mut realm, &self.chunk);
     }
 }
 
@@ -58,13 +56,13 @@ pub(crate) struct DefaultTeeReadRequest {
     canceled_2: Rc<Cell<bool>>,
     #[conditional_malloc_size_of]
     clone_for_branch_2: Rc<Cell<bool>>,
-    #[conditional_malloc_size_of]
-    cancel_promise: Rc<Promise>,
+    cancel_promise: TracedPromise,
     tee_underlying_source: Dom<DefaultTeeUnderlyingSource>,
 }
 impl DefaultTeeReadRequest {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
+        cx: &mut JSContext,
         stream: &ReadableStream,
         branch_1: &ReadableStream,
         branch_2: &ReadableStream,
@@ -73,11 +71,11 @@ impl DefaultTeeReadRequest {
         canceled_1: Rc<Cell<bool>>,
         canceled_2: Rc<Cell<bool>>,
         clone_for_branch_2: Rc<Cell<bool>>,
-        cancel_promise: Rc<Promise>,
+        cancel_promise: &RootedPromise,
         tee_underlying_source: &DefaultTeeUnderlyingSource,
-        can_gc: CanGc,
     ) -> DomRoot<Self> {
         reflect_dom_object(
+            cx,
             Box::new(DefaultTeeReadRequest {
                 reflector_: Reflector::new(),
                 stream: Dom::from_ref(stream),
@@ -88,18 +86,17 @@ impl DefaultTeeReadRequest {
                 canceled_1,
                 canceled_2,
                 clone_for_branch_2,
-                cancel_promise,
+                cancel_promise: cancel_promise.to_traced(),
                 tee_underlying_source: Dom::from_ref(tee_underlying_source),
             }),
             &*stream.global(),
-            can_gc,
         )
     }
     /// Call into cancel of the stream,
     /// <https://streams.spec.whatwg.org/#readable-stream-cancel>
     pub(crate) fn stream_cancel(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         global: &GlobalScope,
         reason: SafeHandleValue,
     ) {
@@ -107,7 +104,11 @@ impl DefaultTeeReadRequest {
     }
     /// Enqueue a microtask to perform the chunk steps
     /// <https://streams.spec.whatwg.org/#ref-for-read-request-chunk-steps%E2%91%A2>
-    pub(crate) fn enqueue_chunk_steps(&self, chunk: RootedTraceableBox<Heap<JSVal>>) {
+    pub(crate) fn enqueue_chunk_steps(
+        &self,
+        cx: &mut JSContext,
+        chunk: RootedTraceableBox<Heap<JSVal>>,
+    ) {
         // Queue a microtask to perform the following steps:
         let tee_read_request_chunk = DefaultTeeReadRequestMicrotask {
             chunk: Heap::boxed(*chunk.handle()),
@@ -115,51 +116,66 @@ impl DefaultTeeReadRequest {
         };
         self.stream
             .global()
-            .enqueue_microtask(Microtask::ReadableStreamTeeReadRequest(
-                tee_read_request_chunk,
-            ));
+            .enqueue_microtask(cx, Box::new(tee_read_request_chunk));
     }
     /// <https://streams.spec.whatwg.org/#ref-for-read-request-chunk-steps%E2%91%A2>
     #[expect(clippy::borrowed_box)]
-    pub(crate) fn chunk_steps(&self, cx: &mut js::context::JSContext, chunk: &Box<Heap<JSVal>>) {
+    pub(crate) fn chunk_steps(&self, cx: &mut JSContext, chunk: &Box<Heap<JSVal>>) {
         let global = &self.stream.global();
         // Set readAgain to false.
         self.read_again.set(false);
         // Let chunk1 and chunk2 be chunk.
-        let chunk1 = chunk;
-        let chunk2 = chunk;
-
-        rooted!(&in(cx) let chunk1_value = chunk1.get());
-        rooted!(&in(cx) let chunk2_value = chunk2.get());
+        rooted!(&in(cx) let chunk1_value = chunk.get());
+        rooted!(&in(cx) let mut chunk2_value = chunk.get());
         // If canceled_2 is false and cloneForBranch2 is true,
         if !self.canceled_2.get() && self.clone_for_branch_2.get() {
             // Let cloneResult be StructuredClone(chunk2).
-            rooted!(&in(cx) let mut clone_result = UndefinedValue());
-            let data = structuredclone::write(cx.into(), chunk2_value.handle(), None).unwrap();
+            let data = match structuredclone::write(cx, chunk2_value.handle(), None) {
+                Ok(data) => data,
+                Err(error) => {
+                    // If cloneResult is an abrupt completion,
+                    rooted!(&in(cx) let mut error_value = UndefinedValue());
+                    error.to_jsval(cx, global, error_value.handle_mut());
+                    // Perform ! ReadableStreamDefaultControllerError(branch_1.[[controller]], cloneResult.[[Value]]).
+                    self.readable_stream_default_controller_error(
+                        cx,
+                        &self.branch_1,
+                        error_value.handle(),
+                    );
+
+                    // Perform ! ReadableStreamDefaultControllerError(branch_2.[[controller]], cloneResult.[[Value]]).
+                    self.readable_stream_default_controller_error(
+                        cx,
+                        &self.branch_2,
+                        error_value.handle(),
+                    );
+                    // Resolve cancelPromise with ! ReadableStreamCancel(stream, cloneResult.[[Value]]).
+                    self.stream_cancel(cx, global, error_value.handle());
+                    // Return.
+                    return;
+                },
+            };
             // If cloneResult is an abrupt completion,
-            if structuredclone::read(global, data, clone_result.handle_mut(), CanGc::from_cx(cx))
-                .is_err()
-            {
+            if let Err(error) = structuredclone::read(cx, global, data, chunk2_value.handle_mut()) {
+                rooted!(&in(cx) let mut error_value = UndefinedValue());
+                error.to_jsval(cx, global, error_value.handle_mut());
                 // Perform ! ReadableStreamDefaultControllerError(branch_1.[[controller]], cloneResult.[[Value]]).
                 self.readable_stream_default_controller_error(
+                    cx,
                     &self.branch_1,
-                    clone_result.handle(),
-                    CanGc::from_cx(cx),
+                    error_value.handle(),
                 );
 
                 // Perform ! ReadableStreamDefaultControllerError(branch_2.[[controller]], cloneResult.[[Value]]).
                 self.readable_stream_default_controller_error(
+                    cx,
                     &self.branch_2,
-                    clone_result.handle(),
-                    CanGc::from_cx(cx),
+                    error_value.handle(),
                 );
                 // Resolve cancelPromise with ! ReadableStreamCancel(stream, cloneResult.[[Value]]).
-                self.stream_cancel(cx, global, clone_result.handle());
+                self.stream_cancel(cx, global, error_value.handle());
                 // Return.
                 return;
-            } else {
-                // Otherwise, set chunk2 to cloneResult.[[Value]].
-                chunk2.set(*clone_result);
             }
         }
         // If canceled_1 is false, perform ! ReadableStreamDefaultControllerEnqueue(branch_1.[[controller]], chunk1).
@@ -186,20 +202,20 @@ impl DefaultTeeReadRequest {
         }
     }
     /// <https://streams.spec.whatwg.org/#read-request-close-steps>
-    pub(crate) fn close_steps(&self, can_gc: CanGc) {
+    pub(crate) fn close_steps(&self, cx: &mut JSContext) {
         // Set reading to false.
         self.reading.set(false);
         // If canceled_1 is false, perform ! ReadableStreamDefaultControllerClose(branch_1.[[controller]]).
         if !self.canceled_1.get() {
-            self.readable_stream_default_controller_close(&self.branch_1, can_gc);
+            self.readable_stream_default_controller_close(cx, &self.branch_1);
         }
         // If canceled_2 is false, perform ! ReadableStreamDefaultControllerClose(branch_2.[[controller]]).
         if !self.canceled_2.get() {
-            self.readable_stream_default_controller_close(&self.branch_2, can_gc);
+            self.readable_stream_default_controller_close(cx, &self.branch_2);
         }
         // If canceled_1 is false or canceled_2 is false, resolve cancelPromise with undefined.
         if !self.canceled_1.get() || !self.canceled_2.get() {
-            self.cancel_promise.resolve_native(&(), can_gc);
+            self.cancel_promise.resolve_native(cx, &());
         }
     }
     /// <https://streams.spec.whatwg.org/#read-request-error-steps>
@@ -211,7 +227,7 @@ impl DefaultTeeReadRequest {
     /// <https://streams.spec.whatwg.org/#readable-stream-default-controller-enqueue>
     fn readable_stream_default_controller_enqueue(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         stream: &ReadableStream,
         chunk: SafeHandleValue,
     ) {
@@ -223,23 +239,26 @@ impl DefaultTeeReadRequest {
 
     /// Call into close of the default controller of a stream,
     /// <https://streams.spec.whatwg.org/#readable-stream-default-controller-close>
-    fn readable_stream_default_controller_close(&self, stream: &ReadableStream, can_gc: CanGc) {
-        stream.get_default_controller().close(can_gc);
+    fn readable_stream_default_controller_close(
+        &self,
+        cx: &mut JSContext,
+        stream: &ReadableStream,
+    ) {
+        stream.get_default_controller().close(cx);
     }
 
     /// Call into error of the default controller of stream,
     /// <https://streams.spec.whatwg.org/#readable-stream-default-controller-error>
     fn readable_stream_default_controller_error(
         &self,
+        cx: &mut JSContext,
         stream: &ReadableStream,
         error: SafeHandleValue,
-        can_gc: CanGc,
     ) {
-        stream.get_default_controller().error(error, can_gc);
+        stream.get_default_controller().error(cx, error);
     }
 
-    pub(crate) fn pull_algorithm(&self, cx: &mut js::context::JSContext) {
-        self.tee_underlying_source
-            .pull_algorithm(CanGc::from_cx(cx));
+    pub(crate) fn pull_algorithm(&self, cx: &mut JSContext) {
+        self.tee_underlying_source.pull_algorithm(cx);
     }
 }

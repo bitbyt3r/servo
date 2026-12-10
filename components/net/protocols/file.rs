@@ -7,7 +7,7 @@ use std::future::{Future, ready};
 use std::io::{BufReader, Seek, SeekFrom};
 use std::pin::Pin;
 
-use headers::{ContentType, HeaderMapExt, Range};
+use headers::{ContentLength, ContentRange, ContentType, HeaderMapExt, Range};
 use http::Method;
 use net_traits::request::Request;
 use net_traits::response::{Response, ResponseBody};
@@ -43,7 +43,7 @@ impl ProtocolHandler for FileProtocolHander {
                 });
             }
 
-            if let Ok(file) = File::open(file_path.clone()) {
+            if let Ok(file) = File::open(&file_path) {
                 // Get range bounds (if any) and try to seek to the requested offset.
                 // If seeking fails, bail out with a NetworkError.
                 let file_size = match file.metadata() {
@@ -73,8 +73,24 @@ impl ProtocolHandler for FileProtocolHander {
                     partial_content(&mut response);
                 }
 
+                // Set Content-Length and Content-Range headers when end is determinable.
+                let end_byte = range.end.map(|e| e as u64).or(file_size);
+                if let Some(end_byte) = end_byte {
+                    let start_byte = range.start as u64;
+
+                    response
+                        .headers
+                        .typed_insert(ContentLength(end_byte - start_byte));
+                    if is_range_request &&
+                        let Ok(content_range) =
+                            ContentRange::bytes(start_byte..end_byte, file_size)
+                    {
+                        response.headers.typed_insert(content_range);
+                    }
+                }
+
                 // Set Content-Type header.
-                let mime = mime_guess::from_path(file_path).first_or_octet_stream();
+                let mime = mime_guess::from_path(&file_path).first_or_octet_stream();
                 response.headers.typed_insert(ContentType::from(mime));
 
                 // Setup channel to receive cross-thread messages about the file fetch

@@ -3,26 +3,27 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref};
-use std::rc::Rc;
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
+use script_bindings::cell::DomRefCell;
+use script_bindings::codegen::GenericBindings::StyleSheetBinding::StyleSheetMethods;
 use script_bindings::inheritance::Castable;
+use script_bindings::reflector::{reflect_dom_object, reflect_dom_object_with_proto};
 use script_bindings::root::Dom;
 use servo_arc::Arc;
-use style::media_queries::MediaList as StyleMediaList;
+use servo_url::ServoUrl;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{
-    AllowImportRules, CssRuleTypes, Origin, Stylesheet as StyleStyleSheet, StylesheetContents,
+    AllowImportRules, Origin, Stylesheet as StyleStyleSheet, StylesheetContents,
     StylesheetInDocument, UrlExtraData,
 };
 
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
 use super::stylesheetlist::StyleSheetListOwner;
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
     CSSStyleSheetInit, CSSStyleSheetMethods,
 };
@@ -30,10 +31,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::GenericBindings::CSSRuleListBinding::CSSRuleList_Binding::CSSRuleListMethods;
 use crate::dom::bindings::codegen::UnionTypes::MediaListOrString;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::{
-    DomGlobal, reflect_dom_object, reflect_dom_object_with_proto,
-};
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
@@ -41,10 +40,9 @@ use crate::dom::element::Element;
 use crate::dom::html::htmlstyleelement::HTMLStyleElement;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::NodeTraits;
+use crate::dom::promise::RootedPromise;
 use crate::dom::types::Promise;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
-use crate::test::TrustedPromise;
 
 #[dom_struct]
 pub(crate) struct CSSStyleSheet {
@@ -66,9 +64,6 @@ pub(crate) struct CSSStyleSheet {
     #[no_trace]
     style_shared_lock: SharedRwLock,
 
-    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-origin-clean-flag>
-    origin_clean: Cell<bool>,
-
     /// In which [Document] that this stylesheet was constructed.
     ///
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-constructor-document>
@@ -76,6 +71,13 @@ pub(crate) struct CSSStyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-disallow-modification-flag>
     disallow_modification: Cell<bool>,
+
+    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-origin-clean-flag>
+    origin_clean: Cell<bool>,
+
+    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-stylesheet-base-url>
+    #[no_trace]
+    stylesheet_base_url: DomRefCell<Option<ServoUrl>>,
 
     /// Documents or shadow DOMs thats adopt this stylesheet, they will be notified whenever
     /// the stylesheet is modified.
@@ -87,12 +89,11 @@ impl CSSStyleSheet {
         owner: Option<&Element>,
         type_: DOMString,
         href: Option<DOMString>,
-        title: Option<DOMString>,
         stylesheet: Arc<StyleStyleSheet>,
         constructor_document: Option<&Document>,
     ) -> CSSStyleSheet {
         CSSStyleSheet {
-            stylesheet: StyleSheet::new_inherited(type_, href, title),
+            stylesheet: StyleSheet::new_inherited(type_, href),
             owner_node: MutNullableDom::new(owner),
             rule_list: MutNullableDom::new(None),
             style_shared_lock: stylesheet.shared_lock.clone(),
@@ -101,62 +102,58 @@ impl CSSStyleSheet {
             constructor_document: constructor_document.map(Dom::from_ref),
             adopters: Default::default(),
             disallow_modification: Cell::new(false),
+            stylesheet_base_url: Default::default(),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         owner: Option<&Element>,
         type_: DOMString,
         href: Option<DOMString>,
-        title: Option<DOMString>,
         stylesheet: Arc<StyleStyleSheet>,
         constructor_document: Option<&Document>,
-        can_gc: CanGc,
     ) -> DomRoot<CSSStyleSheet> {
         reflect_dom_object(
+            cx,
             Box::new(CSSStyleSheet::new_inherited(
                 owner,
                 type_,
                 href,
-                title,
                 stylesheet,
                 constructor_document,
             )),
             window,
-            can_gc,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new_with_proto(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
         owner: Option<&Element>,
         type_: DOMString,
         href: Option<DOMString>,
-        title: Option<DOMString>,
         stylesheet: Arc<StyleStyleSheet>,
         constructor_document: Option<&Document>,
-        can_gc: CanGc,
     ) -> DomRoot<CSSStyleSheet> {
         reflect_dom_object_with_proto(
+            cx,
             Box::new(CSSStyleSheet::new_inherited(
                 owner,
                 type_,
                 href,
-                title,
                 stylesheet,
                 constructor_document,
             )),
             window,
             proto,
-            can_gc,
         )
     }
 
-    fn rulelist(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
+    pub(crate) fn rulelist(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
         self.rule_list.or_init(|| {
             let sheet = self.style_stylesheet.borrow();
             let guard = sheet.shared_lock.read();
@@ -164,6 +161,7 @@ impl CSSStyleSheet {
             CSSRuleList::new(
                 cx,
                 self.global().as_window(),
+                None,
                 self,
                 RulesSource::Rules(rules),
             )
@@ -174,13 +172,37 @@ impl CSSStyleSheet {
         self.style_stylesheet.borrow().disabled()
     }
 
+    pub(crate) fn href(&self) -> Option<DOMString> {
+        self.upcast::<StyleSheet>().GetHref()
+    }
+
+    pub(crate) fn title(&self) -> DOMString {
+        self.upcast::<StyleSheet>().GetTitle().unwrap_or_default()
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(crate) fn get_rule_count(&self) -> u32 {
+        let sheet = self.style_stylesheet.borrow();
+        let guard = sheet.shared_lock.read();
+        sheet.contents(&guard).rules.read_with(&guard).0.len() as u32
+    }
+
+    pub(crate) fn origin(&self) -> Origin {
+        let guard = self.style_shared_lock.read();
+        self.style_stylesheet()
+            .clone()
+            .contents
+            .read_with(&guard)
+            .origin
+    }
+
     pub(crate) fn owner_node(&self) -> Option<DomRoot<Element>> {
         self.owner_node.get()
     }
 
-    pub(crate) fn set_disabled(&self, disabled: bool) {
+    pub(crate) fn set_disabled(&self, no_gc: &NoGC, disabled: bool) {
         if self.style_stylesheet.borrow().set_disabled(disabled) {
-            self.notify_invalidations();
+            self.notify_invalidations(no_gc);
         }
     }
 
@@ -237,7 +259,7 @@ impl CSSStyleSheet {
         }
     }
 
-    pub(crate) fn will_modify(&self) {
+    pub(crate) fn will_modify(&self, no_gc: &NoGC) {
         let Some(node) = self.owner_node.get() else {
             return;
         };
@@ -246,7 +268,7 @@ impl CSSStyleSheet {
             return;
         };
 
-        node.will_modify_stylesheet();
+        node.will_modify_stylesheet(no_gc);
     }
 
     pub(crate) fn update_style_stylesheet(
@@ -268,12 +290,12 @@ impl CSSStyleSheet {
     }
 
     /// Invalidate all stylesheet set this stylesheet is a part on.
-    pub(crate) fn notify_invalidations(&self) {
+    pub(crate) fn notify_invalidations(&self, no_gc: &NoGC) {
         if let Some(owner) = self.owner_node() {
-            owner.stylesheet_list_owner().invalidate_stylesheets();
+            owner.stylesheet_list_owner().invalidate_stylesheets(no_gc);
         }
         for adopter in self.adopters.borrow().iter() {
-            adopter.invalidate_stylesheets();
+            adopter.invalidate_stylesheets(no_gc);
         }
     }
 
@@ -283,18 +305,24 @@ impl CSSStyleSheet {
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync> Steps 2+
-    fn do_replace_sync(&self, text: USVString) {
+    fn do_replace_sync(&self, no_gc: &NoGC, text: USVString) {
         // Step 2. Let rules be the result of running parse a stylesheet’s contents from text.
         let global = self.global();
         let window = global.as_window();
 
-        self.will_modify();
+        self.will_modify(no_gc);
 
         let _span = profile_traits::trace_span!("ParseStylesheet").entered();
         let sheet = self.style_stylesheet();
+        let stylesheet_base_url = self
+            .stylesheet_base_url
+            .borrow()
+            .clone()
+            .unwrap_or(window.get_url());
+
         let new_contents = StylesheetContents::from_str(
             &text,
-            UrlExtraData(window.get_url().get_arc()),
+            UrlExtraData(stylesheet_base_url.get_arc()),
             Origin::Author,
             &self.style_shared_lock,
             None,
@@ -315,27 +343,25 @@ impl CSSStyleSheet {
         self.rule_list.set(None);
 
         // Notify invalidation to update the styles immediately.
-        self.notify_invalidations();
+        self.notify_invalidations(no_gc);
     }
 }
 
 impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssstylesheet>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         options: &CSSStyleSheetInit,
     ) -> DomRoot<Self> {
         let doc = window.Document();
-        let shared_lock = doc.style_shared_lock().clone();
+        let shared_lock = doc.style_shared_author_lock().clone();
         let media = Arc::new(shared_lock.wrap(match &options.media {
-            Some(media) => match media {
-                MediaListOrString::MediaList(media_list) => media_list.clone_media_list(),
-                MediaListOrString::String(str) => MediaList::parse_media_list(&str.str(), window),
-            },
-            None => StyleMediaList::empty(),
+            MediaListOrString::MediaList(media_list) => media_list.clone_media_list(),
+            MediaListOrString::String(str) => MediaList::parse_media_list(&str.str(), window),
         }));
+
         let stylesheet = Arc::new(StyleStyleSheet::from_str(
             "",
             UrlExtraData(window.get_url().get_arc()),
@@ -350,23 +376,38 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         if options.disabled {
             stylesheet.set_disabled(true);
         }
-        Self::new_with_proto(
+
+        // Step 1. Construct a new CSSStyleSheet object sheet.
+        // Note: Subsequent steps are implicitly handled by the arguments passed down.
+        let sheet = Self::new_with_proto(
+            cx,
             window,
             proto,
             None, // owner
-            "text/css".into(),
+            DOMString::from_static("text/css"),
             None, // href
-            None, // title
             stylesheet,
             Some(&window.Document()), // constructor_document
-            can_gc,
-        )
+        );
+
+        let base_url = options
+            .baseURL
+            .as_ref()
+            .and_then(|url| ServoUrl::parse(&url.str()).ok());
+        // Step 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
+        *sheet.stylesheet_base_url.safe_borrow_mut(cx) = base_url;
+
+        // Step 14. Return sheet.
+        sheet
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>
     fn GetCssRules(&self, cx: &mut JSContext) -> Fallible<DomRoot<CSSRuleList>> {
+        // If the origin-clean flag is unset, we throw an error as the API implicitly allows modification of CSS rules.
         if !self.origin_clean.get() {
-            return Err(Error::Security(None));
+            return Err(Error::Security(Some(
+                "Not allowed to access cross-origin style sheet".to_string(),
+            )));
         }
         Ok(self.rulelist(cx))
     }
@@ -375,30 +416,37 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
     fn InsertRule(&self, cx: &mut JSContext, rule: DOMString, index: u32) -> Fallible<u32> {
         // Step 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.origin_clean.get() {
-            return Err(Error::Security(None));
+            return Err(Error::Security(Some(
+                "Not allowed to access cross-origin style sheet".to_string(),
+            )));
         }
 
         // Step 2. If the disallow modification flag is set, throw a NotAllowedError DOMException.
         if self.disallow_modification() {
-            return Err(Error::NotAllowed(None));
+            return Err(Error::NotAllowed(Some(
+                "This method can only be called on modifiable style sheets".to_string(),
+            )));
         }
 
-        self.rulelist(cx)
-            .insert_rule(cx, &rule, index, CssRuleTypes::default(), None)
+        self.rulelist(cx).insert_rule(cx, &rule, index)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-deleterule>
     fn DeleteRule(&self, cx: &mut JSContext, index: u32) -> ErrorResult {
         // Step 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.origin_clean.get() {
-            return Err(Error::Security(None));
+            return Err(Error::Security(Some(
+                "Not allowed to access cross-origin style sheet".to_string(),
+            )));
         }
 
         // Step 2. If the disallow modification flag is set, throw a NotAllowedError DOMException.
         if self.disallow_modification() {
-            return Err(Error::NotAllowed(None));
+            return Err(Error::NotAllowed(Some(
+                "This method can only be called on modifiable style sheets".to_string(),
+            )));
         }
-        self.rulelist(cx).remove_rule(index)
+        self.rulelist(cx).remove_rule(cx, index)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-rules>
@@ -445,14 +493,21 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-replace>
-    fn Replace(&self, cx: &mut CurrentRealm, text: USVString) -> Fallible<Rc<Promise>> {
+    fn Replace(&self, cx: &mut CurrentRealm, text: USVString) -> Fallible<RootedPromise> {
         // Step 1. Let promise be a promise.
         let promise = Promise::new_in_realm(cx);
 
         // Step 2. If the constructed flag is not set, or the disallow modification flag is set,
         // reject promise with a NotAllowedError DOMException and return promise.
-        if !self.is_constructed() || self.disallow_modification() {
-            return Err(Error::NotAllowed(None));
+        if !self.is_constructed() {
+            return Err(Error::NotAllowed(Some(
+                "This method can only be called on constructed style sheets".to_string(),
+            )));
+        }
+        if self.disallow_modification() {
+            return Err(Error::NotAllowed(Some(
+                "This method can only be called on modifiable style sheets".to_string(),
+            )));
         }
 
         // Step 3. Set the disallow modification flag.
@@ -460,7 +515,7 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
 
         // Step 4. In parallel, do these steps:
         let trusted_sheet = Trusted::new(self);
-        let trusted_promise = TrustedPromise::new(promise.clone());
+        let trusted_promise = TrustedPromise::from(&promise);
 
         self.global()
             .task_manager()
@@ -469,26 +524,33 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
                 let sheet = trusted_sheet.root();
 
                 // Step 4.1..4.3
-                sheet.do_replace_sync(text);
+                sheet.do_replace_sync(cx.no_gc(), text);
 
                 // Step 4.4. Unset sheet’s disallow modification flag.
                 sheet.disallow_modification.set(false);
 
                 // Step 4.5. Resolve promise with sheet.
-                trusted_promise.root().resolve_native(&sheet, CanGc::from_cx(cx));
+                trusted_promise.root(cx).resolve_native(cx, &sheet);
             }));
 
         Ok(promise)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync>
-    fn ReplaceSync(&self, text: USVString) -> Result<(), Error> {
+    fn ReplaceSync(&self, no_gc: &NoGC, text: USVString) -> Result<(), Error> {
         // Step 1. If the constructed flag is not set, or the disallow modification flag is set,
         // throw a NotAllowedError DOMException.
         if !self.is_constructed() || self.disallow_modification() {
-            return Err(Error::NotAllowed(None));
+            return Err(Error::NotAllowed(Some(
+                "This method can only be called on constructed style sheets".to_string(),
+            )));
         }
-        self.do_replace_sync(text);
+        if self.disallow_modification() {
+            return Err(Error::NotAllowed(Some(
+                "This method can only be called on modifiable style sheets".to_string(),
+            )));
+        }
+        self.do_replace_sync(no_gc, text);
         Ok(())
     }
 }

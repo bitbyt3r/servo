@@ -8,23 +8,40 @@ use serde::{Deserialize, Serialize};
 use servo_arc::Arc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 
+/// <https://fetch.spec.whatwg.org/#connection-timing-info>
+#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+pub struct ConnectionTimingInfo {
+    /// <https://fetch.spec.whatwg.org/#connection-timing-info-domain-lookup-start-time>
+    pub domain_lookup_start_time: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#connection-timing-info-connection-start-time>
+    pub connection_start_time: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#connection-timing-info-connection-end-time>
+    pub connection_end_time: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#connection-timing-info-secure-connection-start-time>
+    pub secure_connection_start_time: Option<CrossProcessInstant>,
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ResourceFetchTiming {
-    pub domain_lookup_start: Option<CrossProcessInstant>,
     pub timing_check_passed: bool,
     pub timing_type: ResourceTimingType,
     /// Number of redirects until final resource (currently limited to 20)
     pub redirect_count: u16,
+    /// <https://fetch.spec.whatwg.org/#fetch-timing-info-start-time>
     pub request_start: Option<CrossProcessInstant>,
-    pub secure_connection_start: Option<CrossProcessInstant>,
     pub response_start: Option<CrossProcessInstant>,
     pub fetch_start: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#fetch-timing-info-end-time>
     pub response_end: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#fetch-timing-info-redirect-start-time>
     pub redirect_start: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#fetch-timing-info-redirect-end-time>
     pub redirect_end: Option<CrossProcessInstant>,
-    pub connect_start: Option<CrossProcessInstant>,
-    pub connect_end: Option<CrossProcessInstant>,
     pub start_time: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#fetch-timing-info-final-service-worker-start-time>
+    pub final_service_worker_start_time: Option<CrossProcessInstant>,
+    /// <https://fetch.spec.whatwg.org/#fetch-timing-info-final-connection-timing-info>
+    pub final_connection_timing_info: Option<ConnectionTimingInfo>,
     pub preloaded: bool,
 }
 
@@ -64,6 +81,7 @@ pub enum ResourceAttribute {
     SecureConnectionStart,
     ResponseEnd,
     StartTime(ResourceTimeValue),
+    FinalServiceWorkerStartTime,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
@@ -79,18 +97,16 @@ impl ResourceFetchTiming {
         ResourceFetchTiming {
             timing_type,
             timing_check_passed: true,
-            domain_lookup_start: None,
             redirect_count: 0,
-            secure_connection_start: None,
             request_start: None,
             response_start: None,
             fetch_start: None,
             redirect_start: None,
             redirect_end: None,
-            connect_start: None,
-            connect_end: None,
             response_end: None,
             start_time: None,
+            final_service_worker_start_time: None,
+            final_connection_timing_info: None,
             preloaded: false,
         }
     }
@@ -109,7 +125,9 @@ impl ResourceFetchTiming {
         }
         let now = Some(CrossProcessInstant::now());
         match attribute {
-            ResourceAttribute::DomainLookupStart => self.domain_lookup_start = now,
+            ResourceAttribute::DomainLookupStart => {
+                self.connection_timing_info_mut().domain_lookup_start_time = now
+            },
             ResourceAttribute::RedirectCount(count) => self.redirect_count = count,
             ResourceAttribute::RequestStart => self.request_start = now,
             ResourceAttribute::ResponseStart => self.response_start = now,
@@ -126,16 +144,31 @@ impl ResourceFetchTiming {
                 RedirectEndValue::ResponseEnd => self.redirect_end = self.response_end,
             },
             ResourceAttribute::FetchStart => self.fetch_start = now,
-            ResourceAttribute::ConnectStart(instant) => self.connect_start = Some(instant),
-            ResourceAttribute::ConnectEnd(instant) => self.connect_end = Some(instant),
-            ResourceAttribute::SecureConnectionStart => self.secure_connection_start = now,
+            ResourceAttribute::ConnectStart(instant) => {
+                self.connection_timing_info_mut().connection_start_time = Some(instant)
+            },
+            ResourceAttribute::ConnectEnd(instant) => {
+                self.connection_timing_info_mut().connection_end_time = Some(instant)
+            },
+            ResourceAttribute::SecureConnectionStart => {
+                self.connection_timing_info_mut()
+                    .secure_connection_start_time = now
+            },
             ResourceAttribute::ResponseEnd => self.response_end = now,
             ResourceAttribute::StartTime(val) => match val {
                 ResourceTimeValue::RedirectStart
                     if self.redirect_start.is_none() || !self.timing_check_passed => {},
                 _ => self.start_time = self.get_time_value(val),
             },
+            ResourceAttribute::FinalServiceWorkerStartTime => {
+                self.final_service_worker_start_time = now
+            },
         }
+    }
+
+    fn connection_timing_info_mut(&mut self) -> &mut ConnectionTimingInfo {
+        self.final_connection_timing_info
+            .get_or_insert_with(ConnectionTimingInfo::default)
     }
 
     fn get_time_value(&self, time: ResourceTimeValue) -> Option<CrossProcessInstant> {
@@ -149,13 +182,15 @@ impl ResourceFetchTiming {
 
     pub fn mark_timing_check_failed(&mut self) {
         self.timing_check_passed = false;
-        self.domain_lookup_start = None;
+        if let Some(connection_timing_info) = &mut self.final_connection_timing_info {
+            connection_timing_info.domain_lookup_start_time = None;
+            connection_timing_info.connection_start_time = None;
+            connection_timing_info.connection_end_time = None;
+        }
         self.redirect_count = 0;
         self.request_start = None;
         self.response_start = None;
         self.redirect_start = None;
-        self.connect_start = None;
-        self.connect_end = None;
     }
 }
 

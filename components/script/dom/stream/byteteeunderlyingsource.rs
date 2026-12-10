@@ -6,24 +6,26 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
-use js::jsapi::{HandleValueArray, Heap, NewArrayObject, Value};
-use js::jsval::{ObjectValue, UndefinedValue};
+use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
+use js::jsapi::{Heap, Value};
+use js::jsval::UndefinedValue;
 use js::rust::HandleValue as SafeHandleValue;
 use js::typedarray::ArrayBufferViewU8;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use super::byteteereadintorequest::ByteTeeReadIntoRequest;
 use super::readablestream::ReaderType;
 use super::readablestreambyobreader::ReadIntoRequest;
 use crate::dom::bindings::buffer_source::HeapBufferSource;
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::stream::byteteereadrequest::ByteTeeReadRequest;
 use crate::dom::stream::readablestreamdefaultreader::ReadRequest;
 use crate::dom::types::ReadableStream;
-use crate::script_runtime::{CanGc, JSContext as SafeJSContext};
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum ByteTeeCancelAlgorithm {
@@ -57,13 +59,10 @@ pub(crate) struct ByteTeeUnderlyingSource {
     #[conditional_malloc_size_of]
     canceled_2: Rc<Cell<bool>>,
     #[ignore_malloc_size_of = "Mozjs"]
-    #[allow(clippy::redundant_allocation)]
-    reason_1: Rc<Box<Heap<Value>>>,
+    reason_1: Rc<Heap<Value>>,
     #[ignore_malloc_size_of = "Mozjs"]
-    #[allow(clippy::redundant_allocation)]
-    reason_2: Rc<Box<Heap<Value>>>,
-    #[conditional_malloc_size_of]
-    cancel_promise: Rc<Promise>,
+    reason_2: Rc<Heap<Value>>,
+    cancel_promise: TracedPromise,
     #[conditional_malloc_size_of]
     reader_version: Rc<Cell<u64>>,
     tee_cancel_algorithm: ByteTeeCancelAlgorithm,
@@ -72,9 +71,9 @@ pub(crate) struct ByteTeeUnderlyingSource {
 
 impl ByteTeeUnderlyingSource {
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::redundant_allocation)]
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
+        cx: &mut JSContext,
         reader: Rc<RefCell<ReaderType>>,
         stream: &ReadableStream,
         reading: Rc<Cell<bool>>,
@@ -82,15 +81,15 @@ impl ByteTeeUnderlyingSource {
         read_again_for_branch_2: Rc<Cell<bool>>,
         canceled_1: Rc<Cell<bool>>,
         canceled_2: Rc<Cell<bool>>,
-        reason_1: Rc<Box<Heap<Value>>>,
-        reason_2: Rc<Box<Heap<Value>>>,
-        cancel_promise: Rc<Promise>,
+        reason_1: Rc<Heap<Value>>,
+        reason_2: Rc<Heap<Value>>,
+        cancel_promise: &RootedPromise,
         reader_version: Rc<Cell<u64>>,
         tee_cancel_algorithm: ByteTeeCancelAlgorithm,
         byte_tee_pull_algorithm: ByteTeePullAlgorithm,
-        can_gc: CanGc,
     ) -> DomRoot<ByteTeeUnderlyingSource> {
         reflect_dom_object(
+            cx,
             Box::new(ByteTeeUnderlyingSource {
                 reflector_: Reflector::new(),
                 reader,
@@ -104,13 +103,12 @@ impl ByteTeeUnderlyingSource {
                 canceled_2,
                 reason_1,
                 reason_2,
-                cancel_promise,
+                cancel_promise: cancel_promise.to_traced(),
                 reader_version,
                 tee_cancel_algorithm,
                 byte_tee_pull_algorithm,
             }),
             &*stream.global(),
-            can_gc,
         )
     }
 
@@ -123,8 +121,12 @@ impl ByteTeeUnderlyingSource {
     }
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn forward_reader_error(&self, this_reader: Rc<RefCell<ReaderType>>, can_gc: CanGc) {
-        let this_reader = this_reader.borrow_mut();
+    pub(crate) fn forward_reader_error(
+        &self,
+        cx: &mut JSContext,
+        this_reader: Rc<RefCell<ReaderType>>,
+    ) {
+        let this_reader = this_reader.borrow();
         match &*this_reader {
             ReaderType::Default(reader) => {
                 let expected_version = self.reader_version.get();
@@ -133,14 +135,14 @@ impl ByteTeeUnderlyingSource {
                     .get()
                     .expect("Reader should be set.")
                     .byte_tee_append_native_handler_to_closed_promise(
+                        cx,
                         &self.branch_1.get().expect("Branch 1 should be set."),
                         &self.branch_2.get().expect("Branch 2 should be set."),
                         self.canceled_1.clone(),
                         self.canceled_2.clone(),
-                        self.cancel_promise.clone(),
+                        &self.cancel_promise.root(cx),
                         self.reader_version.clone(),
                         expected_version,
-                        can_gc,
                     );
             },
             ReaderType::BYOB(reader) => {
@@ -150,192 +152,200 @@ impl ByteTeeUnderlyingSource {
                     .get()
                     .expect("Reader should be set.")
                     .byte_tee_append_native_handler_to_closed_promise(
+                        cx,
                         &self.branch_1.get().expect("Branch 1 should be set."),
                         &self.branch_2.get().expect("Branch 2 should be set."),
                         self.canceled_1.clone(),
                         self.canceled_2.clone(),
-                        self.cancel_promise.clone(),
+                        &self.cancel_promise.root(cx),
                         self.reader_version.clone(),
                         expected_version,
-                        can_gc,
                     );
             },
         }
     }
 
-    pub(crate) fn pull_with_default_reader(
-        &self,
-        cx: SafeJSContext,
-        global: &GlobalScope,
-        can_gc: CanGc,
-    ) -> Fallible<()> {
-        let mut reader = self.reader.borrow_mut();
-        match &*reader {
-            ReaderType::BYOB(byte_reader) => {
-                // Assert: readIntoRequests is empty.
-                assert!(
+    fn pull_with_default_reader(&self, cx: &mut JSContext, global: &GlobalScope) -> Fallible<()> {
+        rooted!(&in(cx) let mut reader_to_set = None);
+        {
+            let reader = self.reader.borrow();
+            match &*reader {
+                ReaderType::BYOB(byte_reader) => {
+                    // Assert: readIntoRequests is empty.
+                    assert!(
+                        byte_reader
+                            .get()
+                            .expect("Reader should be set.")
+                            .get_num_read_into_requests() ==
+                            0
+                    );
+
+                    // Release BYOB reader.
                     byte_reader
                         .get()
                         .expect("Reader should be set.")
-                        .get_num_read_into_requests() ==
-                        0
-                );
+                        .release(cx)?;
 
-                // Release BYOB reader.
-                byte_reader
-                    .get()
-                    .expect("Reader should be set.")
-                    .release(can_gc)?;
+                    // Acquire default reader.
+                    let default_reader = self
+                        .stream
+                        .acquire_default_reader(cx)
+                        .expect("AcquireReadableStreamDefaultReader should not fail");
 
-                // Acquire default reader.
-                let default_reader = self
-                    .stream
-                    .acquire_default_reader(can_gc)
-                    .expect("AcquireReadableStreamDefaultReader should not fail");
+                    reader_to_set.set(Some(ReaderType::Default(MutNullableDom::new(Some(
+                        &default_reader,
+                    )))));
+                    // We continue after the reader is set, after this match.
+                },
+                ReaderType::Default(reader) => {
+                    let byte_tee_read_request = ByteTeeReadRequest::new(
+                        cx,
+                        &self.branch_1.get().expect("Branch 1 should be set."),
+                        &self.branch_2.get().expect("Branch 2 should be set."),
+                        &self.stream,
+                        self.read_again_for_branch_1.clone(),
+                        self.read_again_for_branch_2.clone(),
+                        self.reading.clone(),
+                        self.canceled_1.clone(),
+                        self.canceled_2.clone(),
+                        &self.cancel_promise.root(cx),
+                        self,
+                        global,
+                    );
 
-                *reader = ReaderType::Default(MutNullableDom::new(Some(&default_reader)));
-                self.reader_version
-                    .set(self.reader_version.get().wrapping_add(1));
-                drop(reader);
+                    rooted!(&in(cx) let read_request = ReadRequest::ByteTee {
+                        byte_tee_read_request: Dom::from_ref(&byte_tee_read_request),
+                    });
 
-                // Attach error forwarding for the new reader.
-                self.forward_reader_error(self.reader.clone(), can_gc);
+                    reader
+                        .get()
+                        .expect("Reader should be set.")
+                        .read(cx, &read_request);
+                },
+            }
+        }
 
-                // IMPORTANT: now actually perform the pull we were asked to do.
-                return self.pull_with_default_reader(cx, global, can_gc);
-            },
-            ReaderType::Default(reader) => {
-                let byte_tee_read_request = ByteTeeReadRequest::new(
-                    &self.branch_1.get().expect("Branch 1 should be set."),
-                    &self.branch_2.get().expect("Branch 2 should be set."),
-                    &self.stream,
-                    self.read_again_for_branch_1.clone(),
-                    self.read_again_for_branch_2.clone(),
-                    self.reading.clone(),
-                    self.canceled_1.clone(),
-                    self.canceled_2.clone(),
-                    self.cancel_promise.clone(),
-                    self,
-                    global,
-                    can_gc,
-                );
+        if reader_to_set.is_some() {
+            *self.reader.borrow_mut() = reader_to_set.take().unwrap();
+            self.reader_version
+                .set(self.reader_version.get().wrapping_add(1));
 
-                let read_request = ReadRequest::ByteTee {
-                    byte_tee_read_request: Dom::from_ref(&byte_tee_read_request),
-                };
+            // Attach error forwarding for the new reader.
+            self.forward_reader_error(cx, self.reader.clone());
 
-                reader
-                    .get()
-                    .expect("Reader should be set.")
-                    .read(cx, &read_request, can_gc);
-            },
+            // IMPORTANT: now actually perform the pull we were asked to do.
+            return self.pull_with_default_reader(cx, global);
         }
 
         Ok(())
     }
 
-    pub(crate) fn pull_with_byob_reader(
+    fn pull_with_byob_reader(
         &self,
-        view: HeapBufferSource<ArrayBufferViewU8>,
+        cx: &mut JSContext,
+        view: &HeapBufferSource<ArrayBufferViewU8>,
         for_branch2: bool,
-        cx: SafeJSContext,
         global: &GlobalScope,
-        can_gc: CanGc,
     ) {
-        let mut reader = self.reader.borrow_mut();
-        match &*reader {
-            ReaderType::BYOB(reader) => {
-                // Let byobBranch be branch2 if forBranch2 is true, and branch1 otherwise.
-                let byob_branch = if for_branch2 {
-                    self.branch_2.get().expect("Branch 2 should be set.")
-                } else {
-                    self.branch_1.get().expect("Branch 1 should be set.")
-                };
+        rooted!(&in(cx) let mut reader_to_set = None);
+        {
+            let reader = self.reader.borrow();
+            match &*reader {
+                ReaderType::BYOB(reader) => {
+                    // Let byobBranch be branch2 if forBranch2 is true, and branch1 otherwise.
+                    let byob_branch = if for_branch2 {
+                        self.branch_2.get().expect("Branch 2 should be set.")
+                    } else {
+                        self.branch_1.get().expect("Branch 1 should be set.")
+                    };
 
-                // let otherBranch be branch2 if forBranch2 is false, and branch1 otherwise.
-                let other_branch = if for_branch2 {
-                    self.branch_1.get().expect("Branch 1 should be set.")
-                } else {
-                    self.branch_2.get().expect("Branch 2 should be set.")
-                };
+                    // let otherBranch be branch2 if forBranch2 is false, and branch1 otherwise.
+                    let other_branch = if for_branch2 {
+                        self.branch_1.get().expect("Branch 1 should be set.")
+                    } else {
+                        self.branch_2.get().expect("Branch 2 should be set.")
+                    };
 
-                // Let readIntoRequest be a read-into request with the following items:
-                let byte_tee_read_into_request = ByteTeeReadIntoRequest::new(
-                    for_branch2,
-                    &byob_branch,
-                    &other_branch,
-                    &self.stream,
-                    self.read_again_for_branch_1.clone(),
-                    self.read_again_for_branch_2.clone(),
-                    self.reading.clone(),
-                    self.canceled_1.clone(),
-                    self.canceled_2.clone(),
-                    self.cancel_promise.clone(),
-                    self,
-                    global,
-                    can_gc,
-                );
+                    // Let readIntoRequest be a read-into request with the following items:
+                    let byte_tee_read_into_request = ByteTeeReadIntoRequest::new(
+                        cx,
+                        for_branch2,
+                        &byob_branch,
+                        &other_branch,
+                        &self.stream,
+                        self.read_again_for_branch_1.clone(),
+                        self.read_again_for_branch_2.clone(),
+                        self.reading.clone(),
+                        self.canceled_1.clone(),
+                        self.canceled_2.clone(),
+                        &self.cancel_promise.root(cx),
+                        self,
+                        global,
+                    );
 
-                let read_into_request = ReadIntoRequest::ByteTee {
-                    byte_tee_read_into_request: Dom::from_ref(&byte_tee_read_into_request),
-                };
+                    rooted!(&in(cx) let read_into_request = ReadIntoRequest::ByteTee {
+                        byte_tee_read_into_request: Dom::from_ref(&byte_tee_read_into_request),
+                    });
 
-                // Perform ! ReadableStreamBYOBReaderRead(reader, view, 1, readIntoRequest).
-                reader.get().expect("Reader should be set.").read(
-                    cx,
-                    view,
-                    1,
-                    &read_into_request,
-                    can_gc,
-                );
-            },
-            ReaderType::Default(default_reader) => {
-                // If reader implements ReadableStreamDefaultReader,
-                // Assert: reader.[[readRequests]] is empty.
-                assert!(
+                    // Perform ! ReadableStreamBYOBReaderRead(reader, view, 1, readIntoRequest).
+                    reader.get().expect("Reader should be set.").read(
+                        cx,
+                        view,
+                        1,
+                        &read_into_request,
+                    );
+                },
+                ReaderType::Default(default_reader) => {
+                    // If reader implements ReadableStreamDefaultReader,
+                    // Assert: reader.[[readRequests]] is empty.
+                    assert!(
+                        default_reader
+                            .get()
+                            .expect("Reader should be set.")
+                            .get_num_read_requests() ==
+                            0
+                    );
+
+                    // Perform ! ReadableStreamDefaultReaderRelease(reader).
                     default_reader
                         .get()
                         .expect("Reader should be set.")
-                        .get_num_read_requests() ==
-                        0
-                );
+                        .release(cx)
+                        .expect("Release should be successful.");
 
-                // Perform ! ReadableStreamDefaultReaderRelease(reader).
-                default_reader
-                    .get()
-                    .expect("Reader should be set.")
-                    .release(can_gc)
-                    .expect("Release should be successful.");
+                    // Set reader to ! AcquireReadableStreamBYOBReader(stream).
+                    let byob_reader = self
+                        .stream
+                        .acquire_byob_reader(cx)
+                        .expect("Reader should be set.");
 
-                // Set reader to ! AcquireReadableStreamBYOBReader(stream).
-                let byob_reader = self
-                    .stream
-                    .acquire_byob_reader(can_gc)
-                    .expect("Reader should be set.");
+                    reader_to_set.set(Some(ReaderType::BYOB(MutNullableDom::new(Some(
+                        &byob_reader,
+                    )))));
+                    // This execution path continues after we set the reader.
+                },
+            }
+        }
 
-                *reader = ReaderType::BYOB(MutNullableDom::new(Some(&byob_reader)));
-                self.reader_version
-                    .set(self.reader_version.get().wrapping_add(1));
+        if reader_to_set.is_some() {
+            *self.reader.borrow_mut() = reader_to_set.take().unwrap();
+            self.reader_version
+                .set(self.reader_version.get().wrapping_add(1));
 
-                drop(reader);
+            // Perform forwardReaderError, given reader.
+            self.forward_reader_error(cx, self.reader.clone());
 
-                // Perform forwardReaderError, given reader.
-                self.forward_reader_error(self.reader.clone(), can_gc);
-
-                // Retry the pull using the BYOB reader we just acquired.
-                self.pull_with_byob_reader(view, for_branch2, cx, global, can_gc);
-            },
+            // Retry the pull using the BYOB reader we just acquired.
+            self.pull_with_byob_reader(cx, view, for_branch2, global);
         }
     }
 
     /// Let pullAlgorithm be the following steps:
     pub(crate) fn pull_algorithm(
         &self,
+        cx: &mut JSContext,
         byte_tee_pull_algorithm: Option<ByteTeePullAlgorithm>,
-        can_gc: CanGc,
-    ) -> Rc<Promise> {
-        let cx = GlobalScope::get_cx();
-
+    ) -> RootedPromise {
         let pull_algorithm =
             byte_tee_pull_algorithm.unwrap_or(self.byte_tee_pull_algorithm.clone());
 
@@ -346,8 +356,7 @@ impl ByteTeeUnderlyingSource {
                     // Set readAgainForBranch1 to true.
                     self.read_again_for_branch_1.set(true);
                     // Return a promise resolved with undefined.
-                    rooted!(in(*cx) let mut rval = UndefinedValue());
-                    return Promise::new_resolved(&self.stream.global(), cx, rval.handle(), can_gc);
+                    return Promise::new_resolved(cx, &self.stream.global(), ());
                 }
 
                 // Set reading to true.
@@ -360,26 +369,25 @@ impl ByteTeeUnderlyingSource {
                     .expect("Branch 1 should be set.")
                     .get_byte_controller();
                 let byob_request = byob_branch_controller
-                    .get_byob_request(cx, can_gc)
+                    .get_byob_request(cx)
                     .expect("Byob request should be set.");
 
                 match byob_request {
                     // If byobRequest is null, perform pullWithDefaultReader.
                     None => {
-                        self.pull_with_default_reader(cx, &self.stream.global(), can_gc)
+                        self.pull_with_default_reader(cx, &self.stream.global())
                             .expect("Pull with default reader should be successful.");
                     },
                     Some(request) => {
                         // Otherwise, perform pullWithBYOBReader, given byobRequest.[[view]] and false.
                         let view = request.get_view();
 
-                        self.pull_with_byob_reader(view, false, cx, &self.stream.global(), can_gc);
+                        self.pull_with_byob_reader(cx, &view, false, &self.stream.global());
                     },
                 }
 
                 // Return a promise resolved with undefined.
-                rooted!(in(*cx) let mut rval = UndefinedValue());
-                Promise::new_resolved(&self.stream.global(), cx, rval.handle(), can_gc)
+                Promise::new_resolved(cx, &self.stream.global(), ())
             },
             ByteTeePullAlgorithm::Pull2Algorithm => {
                 // If reading is true,
@@ -388,8 +396,7 @@ impl ByteTeeUnderlyingSource {
                     self.read_again_for_branch_2.set(true);
 
                     // Return a promise resolved with undefined.
-                    rooted!(in(*cx) let mut rval = UndefinedValue());
-                    return Promise::new_resolved(&self.stream.global(), cx, rval.handle(), can_gc);
+                    return Promise::new_resolved(cx, &self.stream.global(), ());
                 }
 
                 // Set reading to true.
@@ -402,25 +409,24 @@ impl ByteTeeUnderlyingSource {
                     .expect("Branch 2 should be set.")
                     .get_byte_controller();
                 let byob_request = byob_branch_controller
-                    .get_byob_request(cx, can_gc)
+                    .get_byob_request(cx)
                     .expect("Byob request should be set.");
 
                 match byob_request {
                     None => {
-                        self.pull_with_default_reader(cx, &self.stream.global(), can_gc)
+                        self.pull_with_default_reader(cx, &self.stream.global())
                             .expect("Pull with default reader should be successful.");
                     },
                     Some(request) => {
                         // Otherwise, perform pullWithBYOBReader, given byobRequest.[[view]] and true.
                         let view = request.get_view();
 
-                        self.pull_with_byob_reader(view, true, cx, &self.stream.global(), can_gc);
+                        self.pull_with_byob_reader(cx, &view, true, &self.stream.global());
                     },
                 }
 
                 // Return a promise resolved with undefined.
-                rooted!(in(*cx) let mut rval = UndefinedValue());
-                Promise::new_resolved(&self.stream.global(), cx, rval.handle(), can_gc)
+                Promise::new_resolved(cx, &self.stream.global(), ())
             },
         }
     }
@@ -431,9 +437,9 @@ impl ByteTeeUnderlyingSource {
     /// Let cancel2Algorithm be the following steps, taking a reason argument
     pub(crate) fn cancel_algorithm(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         reason: SafeHandleValue,
-    ) -> Option<Result<Rc<Promise>, Error>> {
+    ) -> Option<Result<RootedPromise, Error>> {
         match self.tee_cancel_algorithm {
             ByteTeeCancelAlgorithm::Cancel1Algorithm => {
                 // Set canceled1 to true.
@@ -448,7 +454,7 @@ impl ByteTeeUnderlyingSource {
                 }
 
                 // Return cancelPromise.
-                Some(Ok(self.cancel_promise.clone()))
+                Some(Ok(self.cancel_promise.root(cx)))
             },
             ByteTeeCancelAlgorithm::Cancel2Algorithm => {
                 // Set canceled_2 to true.
@@ -462,21 +468,19 @@ impl ByteTeeUnderlyingSource {
                     self.resolve_cancel_promise(cx);
                 }
                 // Return cancelPromise.
-                Some(Ok(self.cancel_promise.clone()))
+                Some(Ok(self.cancel_promise.root(cx)))
             },
         }
     }
 
-    #[expect(unsafe_code)]
-    fn resolve_cancel_promise(&self, cx: &mut js::context::JSContext) {
+    fn resolve_cancel_promise(&self, cx: &mut JSContext) {
         // Let compositeReason be ! CreateArrayFromList(« reason_1, reason_2 »).
         rooted_vec!(let mut reasons_values);
         reasons_values.push(self.reason_1.get());
         reasons_values.push(self.reason_2.get());
 
-        let reasons_values_array = HandleValueArray::from(&reasons_values);
-        rooted!(&in(cx) let reasons = unsafe { NewArrayObject(cx.raw_cx(), &reasons_values_array) });
-        rooted!(&in(cx) let reasons_value = ObjectValue(reasons.get()));
+        rooted!(&in(cx) let mut reasons_value = UndefinedValue());
+        reasons_values.to_jsval(cx, reasons_value.handle_mut());
 
         // Let cancelResult be ! ReadableStreamCancel(stream, compositeReason).
         let cancel_result = self
@@ -484,7 +488,6 @@ impl ByteTeeUnderlyingSource {
             .cancel(cx, &self.stream.global(), reasons_value.handle());
 
         // Resolve cancelPromise with cancelResult.
-        self.cancel_promise
-            .resolve_native(&cancel_result, CanGc::from_cx(cx));
+        self.cancel_promise.resolve_native(cx, &cancel_result);
     }
 }

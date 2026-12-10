@@ -2,9 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glib::prelude::*;
+use gstreamer_video::prelude::*;
+use malloc_size_of_derive::MallocSizeOf;
 use servo_media_gstreamer_render::Render;
 use servo_media_player::PlayerError;
 use servo_media_player::context::PlayerGLContext;
@@ -80,26 +82,77 @@ mod platform {
     }
 }
 
+#[derive(MallocSizeOf)]
 struct GStreamerBuffer {
+    #[ignore_malloc_size_of = "External Type"]
     frame: gstreamer_video::VideoFrame<gstreamer_video::video_frame::Readable>,
+    stride: usize,
+    row_bytes: usize,
 }
 
 impl Buffer for GStreamerBuffer {
     fn to_vec(&self) -> Option<VideoFrameData> {
         let data = self.frame.plane_data(0).ok()?;
-        Some(VideoFrameData::Raw(Arc::new(data.to_vec())))
+        if self.stride == self.row_bytes {
+            return Some(VideoFrameData::Raw(Arc::new(data.to_vec())));
+        }
+        // Whatever consumes VideoFrame expects packed lines, so we discard the
+        // padding at the end of each line.
+        let mut packed = Vec::with_capacity(self.row_bytes * self.frame.height() as usize);
+        for row in data.chunks_exact(self.stride) {
+            packed.extend_from_slice(&row[..self.row_bytes]);
+        }
+        Some(VideoFrameData::Raw(Arc::new(packed)))
     }
 }
 
+/// A video output the embedder installs for all players, for instance to
+/// keep decoded frames on the GPU.  Players that get one from
+/// [`VideoOutput::new_player`] do not use the GL render.
+pub trait VideoOutput: Send + Sync {
+    /// The output of a new player, or `None` for the default one.
+    fn new_player(&self) -> Option<Box<dyn PlayerVideoOutput>>;
+}
+
+/// One player's embedder video output.
+pub trait PlayerVideoOutput: Send {
+    /// Set `pipeline`'s video sink, built around `appsink` (whose callbacks
+    /// the player installs).  Returns false to use the default sink.
+    fn setup_video_sink(
+        &self,
+        appsink: &gstreamer_app::AppSink,
+        pipeline: &gstreamer::Element,
+    ) -> bool;
+
+    /// The frame for a sample, or `None` to map it into memory as usual.
+    fn frame(&self, sample: &gstreamer::Sample) -> Option<VideoFrame>;
+}
+
+static VIDEO_OUTPUT: OnceLock<Box<dyn VideoOutput>> = OnceLock::new();
+
+/// Install the embedder's video output.  Must happen before the first player
+/// is created; returns false if one is already installed.
+pub fn set_video_output(output: Box<dyn VideoOutput>) -> bool {
+    VIDEO_OUTPUT.set(output).is_ok()
+}
+
+#[derive(MallocSizeOf)]
 pub struct GStreamerRender {
+    #[ignore_malloc_size_of = "External Type"]
     render: Option<platform::Render>,
+    #[ignore_malloc_size_of = "embedder type"]
+    output: Option<Box<dyn PlayerVideoOutput>>,
 }
 
 impl GStreamerRender {
     pub fn new(gl_context: Box<dyn PlayerGLContext>) -> Self {
-        GStreamerRender {
-            render: platform::create_render(gl_context),
-        }
+        let output = VIDEO_OUTPUT.get().and_then(|output| output.new_player());
+        let render = if output.is_some() {
+            None
+        } else {
+            platform::create_render(gl_context)
+        };
+        GStreamerRender { render, output }
     }
 
     pub fn is_gl(&self) -> bool {
@@ -111,6 +164,11 @@ impl GStreamerRender {
     }
 
     pub fn get_frame_from_sample(&self, sample: gstreamer::Sample) -> Option<VideoFrame> {
+        if let Some(output) = self.output.as_ref() &&
+            let Some(frame) = output.frame(&sample)
+        {
+            return Some(frame);
+        }
         if let Some(render) = self.render.as_ref() {
             render.build_frame(sample)
         } else {
@@ -118,11 +176,22 @@ impl GStreamerRender {
             let caps = sample.caps()?;
             let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
             let frame = gstreamer_video::VideoFrame::from_buffer_readable(buffer, &info).ok()?;
+            let row_bytes = info.width() as usize * 4; // BGRA => 4
+            // This comes from the mapped frame, that respects GstVideoMeta.
+            // Caps understate it when the decoder aligns rows, as VideoToolbox
+            // does on macOS.
+            let stride = usize::try_from(*frame.plane_stride().first()?)
+                .ok()
+                .filter(|stride| *stride >= row_bytes)?;
 
             VideoFrame::new(
                 info.width() as i32,
                 info.height() as i32,
-                Arc::new(GStreamerBuffer { frame }),
+                Arc::new(GStreamerBuffer {
+                    frame,
+                    stride,
+                    row_bytes,
+                }),
             )
         }
     }
@@ -137,6 +206,12 @@ impl GStreamerRender {
             .downcast::<gstreamer_app::AppSink>()
             .unwrap();
 
+        if let Some(output) = self.output.as_ref() &&
+            output.setup_video_sink(&appsink, pipeline)
+        {
+            return Ok(appsink);
+        }
+
         if let Some(render) = self.render.as_ref() {
             render.build_video_sink(appsink.upcast_ref::<gstreamer::Element>(), pipeline)?
         } else {
@@ -150,5 +225,68 @@ impl GStreamerRender {
         };
 
         Ok(appsink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(width: u32, height: u32, stride: usize) -> gstreamer::Sample {
+        let row_bytes = width as usize * 4; // BGRA => 4
+        let mut data = vec![0xEE_u8; stride * height as usize];
+        for (y, row) in data.chunks_exact_mut(stride).enumerate() {
+            row[..row_bytes].fill(y as u8 + 1);
+        }
+        let mut buffer = gstreamer::Buffer::from_mut_slice(data);
+        gstreamer_video::VideoMeta::add_full(
+            buffer.get_mut().unwrap(),
+            gstreamer_video::VideoFrameFlags::empty(),
+            gstreamer_video::VideoFormat::Bgra,
+            width,
+            height,
+            &[0],
+            &[stride as i32],
+        )
+        .unwrap();
+        let caps =
+            gstreamer_video::VideoInfo::builder(gstreamer_video::VideoFormat::Bgra, width, height)
+                .build()
+                .unwrap()
+                .to_caps()
+                .unwrap();
+        gstreamer::Sample::builder()
+            .buffer(&buffer)
+            .caps(&caps)
+            .build()
+    }
+
+    fn frame_data(width: u32, height: u32, stride: usize) -> Arc<Vec<u8>> {
+        gstreamer::init().unwrap();
+        let render = GStreamerRender { render: None };
+        render
+            .get_frame_from_sample(sample(width, height, stride))
+            .unwrap()
+            .get_data()
+    }
+
+    // VideoToolbox aligns rows to 32 bytes, so 854 BGRA pixels end up as 3424 bytes instead of 3416.
+    #[test]
+    fn padded_rows_are_packed() {
+        let data = frame_data(854, 4, 3424);
+        assert_eq!(data.len(), 3416 * 4);
+        for (y, row) in data.chunks_exact(3416).enumerate() {
+            assert!(row.iter().all(|byte| *byte == y as u8 + 1), "row {y}");
+        }
+    }
+
+    // Normal case with no padding, ensure it does not break.
+    #[test]
+    fn packed_rows_are_unchanged() {
+        let data = frame_data(854, 4, 3416);
+        assert_eq!(data.len(), 3416 * 4);
+        for (y, row) in data.chunks_exact(3416).enumerate() {
+            assert!(row.iter().all(|byte| *byte == y as u8 + 1), "row {y}");
+        }
     }
 }

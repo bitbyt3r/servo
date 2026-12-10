@@ -6,6 +6,7 @@ use std::cell::RefCell;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use script_bindings::reflector::reflect_dom_object;
 use servo_arc::Arc;
 use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
 use style::stylesheets::CssRuleType;
@@ -13,14 +14,15 @@ use style::stylesheets::keyframes_rule::Keyframe;
 
 use super::cssrule::{CSSRule, SpecificCSSRule};
 use super::cssstyledeclaration::{CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner};
+use super::cssstyleproperties::CSSStyleProperties;
 use super::cssstylesheet::CSSStyleSheet;
 use crate::dom::bindings::codegen::Bindings::CSSKeyframeRuleBinding::CSSKeyframeRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object_with_cx};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::cssgroupingrule::CSSGroupingRule;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct CSSKeyframeRule {
@@ -28,16 +30,17 @@ pub(crate) struct CSSKeyframeRule {
     #[ignore_malloc_size_of = "Stylo"]
     #[no_trace]
     keyframe_rule: RefCell<Arc<Locked<Keyframe>>>,
-    style_declaration: MutNullableDom<CSSStyleDeclaration>,
+    style_declaration: MutNullableDom<CSSStyleProperties>,
 }
 
 impl CSSKeyframeRule {
     fn new_inherited(
+        parent_rule: Option<&CSSGroupingRule>,
         parent_stylesheet: &CSSStyleSheet,
         keyframerule: Arc<Locked<Keyframe>>,
     ) -> CSSKeyframeRule {
         CSSKeyframeRule {
-            css_rule: CSSRule::new_inherited(parent_stylesheet),
+            css_rule: CSSRule::new_inherited(parent_rule, parent_stylesheet),
             keyframe_rule: RefCell::new(keyframerule),
             style_declaration: Default::default(),
         }
@@ -46,16 +49,18 @@ impl CSSKeyframeRule {
     pub(crate) fn new(
         cx: &mut JSContext,
         window: &Window,
+        parent_rule: Option<&CSSGroupingRule>,
         parent_stylesheet: &CSSStyleSheet,
         keyframerule: Arc<Locked<Keyframe>>,
     ) -> DomRoot<CSSKeyframeRule> {
-        reflect_dom_object_with_cx(
+        reflect_dom_object(
+            cx,
             Box::new(CSSKeyframeRule::new_inherited(
+                parent_rule,
                 parent_stylesheet,
                 keyframerule,
             )),
             window,
-            cx,
         )
     }
 
@@ -65,7 +70,9 @@ impl CSSKeyframeRule {
         guard: &SharedRwLockReadGuard,
     ) {
         if let Some(ref style_decl) = self.style_declaration.get() {
-            style_decl.update_property_declaration_block(&keyframerule.read_with(guard).block);
+            style_decl
+                .upcast::<CSSStyleDeclaration>()
+                .update_property_declaration_block(&keyframerule.read_with(guard).block);
         }
         *self.keyframe_rule.borrow_mut() = keyframerule;
     }
@@ -73,10 +80,11 @@ impl CSSKeyframeRule {
 
 impl CSSKeyframeRuleMethods<crate::DomTypeHolder> for CSSKeyframeRule {
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframerule-style>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_declaration.or_init(|| {
             let guard = self.css_rule.shared_lock().read();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
+                cx,
                 self.global().as_window(),
                 CSSStyleOwner::CSSRule(
                     Dom::from_ref(self.upcast()),
@@ -84,7 +92,6 @@ impl CSSKeyframeRuleMethods<crate::DomTypeHolder> for CSSKeyframeRule {
                 ),
                 None,
                 CSSModificationAccess::ReadWrite,
-                CanGc::from_cx(cx),
             )
         })
     }

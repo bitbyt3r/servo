@@ -499,6 +499,22 @@ function getEvent(event_type, target, test) {
   });
 }
 
+// Returns a promise that resolves when a child frame posts a subframe-ready
+// message back to the parent and style rules have been applied. When the child
+// frame needs to execute script, such as setting up listeners, it is
+// insufficient to wait for the frame to be loaded, as the load event is
+// received once the child frame's document has been parsed, which is before
+// script execution or style update.
+function loadFrameAndExcecuteScript(frame, src) {
+  return new Promise(async resolve => {
+    const ready =  getMessageData('subframe-ready', frame.contentWindow);
+    frame.src = src;
+    await ready;
+    // Ensure that the child frame has been properly styled.
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  });
+}
+
 // Returns a |Promise| that gets resolved with |event.data| when |window|
 // receives from |source| a "message" event whose |event.data.type| matches the
 // string |message_data_type|.
@@ -537,4 +553,14 @@ function preventDefaultPointerdownOnce(target, test) {
           target.removeEventListener("pointerdown", listener, { once: true }));
     }
   });
+}
+
+// Returns the width of the vertical scrollbar for |element|, or 0 if it has no
+// layout-consuming scrollbar (e.g., overlay scrollbars).
+function getElementScrollbarWidth(element) {
+  const styles = window.getComputedStyle(element);
+  const borderLeft = parseFloat(styles.borderLeftWidth) || 0;
+  const borderRight = parseFloat(styles.borderRightWidth) || 0;
+
+  return element.offsetWidth - element.clientWidth - borderLeft - borderRight;
 }

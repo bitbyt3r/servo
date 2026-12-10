@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 
 use crate::dom::element::Element;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
-use crate::dom::html::input_element::InputActivationState;
+use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
 
 /// Trait for elements with defined activation behavior
 pub(crate) trait Activatable {
@@ -40,11 +40,13 @@ pub(crate) trait Activatable {
     );
 
     /// <https://html.spec.whatwg.org/multipage/#concept-selector-active>
-    fn enter_formal_activation_state(&self) {
-        self.as_element().set_active_state(true);
+    fn enter_formal_activation_state(&self, no_gc: &NoGC) {
+        self.as_element()
+            .set_active_state_on_inclusive_ancestors(no_gc, true);
     }
 
-    fn exit_formal_activation_state(&self) {
-        self.as_element().set_active_state(false);
+    fn exit_formal_activation_state(&self, no_gc: &NoGC) {
+        self.as_element()
+            .set_active_state_on_inclusive_ancestors(no_gc, false);
     }
 }

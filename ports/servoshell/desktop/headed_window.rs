@@ -9,10 +9,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::env;
 use std::rc::Rc;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use crossbeam_channel::{RecvTimeoutError, Sender};
 use euclid::{Angle, Length, Point2D, Rect, Rotation3D, Scale, Size2D, UnknownUnit, Vector3D};
 use keyboard_types::ShortcutMatcher;
 use log::{debug, info};
@@ -24,11 +25,12 @@ use servo::{
     InputMethodControl, Key, KeyState, KeyboardEvent, Modifiers, MouseButton as ServoMouseButton,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey,
     OffscreenRenderingContext, PermissionRequest, RenderingContext, ScreenGeometry, Theme,
-    TouchEvent, TouchEventType, TouchId, WebRenderDebugOption, WebView, WebViewId, WheelDelta,
-    WheelEvent, WheelMode, WindowRenderingContext, convert_rect_to_css_pixel,
+    TouchEvent, TouchEventType, TouchId, TouchPointerType, WebRenderDebugOption, WebView,
+    WebViewId, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+    convert_rect_to_css_pixel,
 };
 use url::Url;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
@@ -48,29 +50,93 @@ use super::geometry::{winit_position_to_euclid_point, winit_size_to_euclid_size}
 use super::keyutils::{CMD_OR_ALT, keyboard_event_from_winit};
 use crate::desktop::accelerated_gl_media::setup_gl_accelerated_media;
 use crate::desktop::dialog::Dialog;
-use crate::desktop::event_loop::AppEvent;
+use crate::desktop::event_loop::{AppEvent, RepaintEventLoopWaker};
 use crate::desktop::gui::Gui;
-use crate::desktop::keyutils::CMD_OR_CONTROL;
+use crate::desktop::keyutils::{CMD_OR_CONTROL, keyboard_modifiers_from_winit_modifiers};
 use crate::prefs::ServoShellPreferences;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
 use crate::window::{
     LINE_HEIGHT, LINE_WIDTH, MIN_WINDOW_INNER_SIZE, PlatformWindow, ServoShellWindow,
-    ServoShellWindowId,
+    ServoShellWindowId, TopLevelWebViewCreationRequest,
 };
 
 pub(crate) const INITIAL_WINDOW_TITLE: &str = "Servo";
 
+pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+pub(crate) struct TooltipTimer {
+    sender: Option<Sender<Option<Instant>>>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl TooltipTimer {
+    fn new(proxy: EventLoopProxy<AppEvent>, window_id: ServoShellWindowId) -> Self {
+        let (sender, receiver) = crossbeam_channel::unbounded::<Option<Instant>>();
+        let join_handle = thread::Builder::new()
+            .name(String::from("TooltipTimerThread"))
+            .spawn(move || {
+                let mut deadline: Option<Instant> = None;
+                loop {
+                    let msg = match deadline {
+                        Some(at) => receiver.recv_deadline(at),
+                        None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+
+                    match msg {
+                        Ok(new_deadline) => deadline = new_deadline,
+                        Err(RecvTimeoutError::Timeout) => {
+                            deadline = None;
+                            let _ = proxy.send_event(AppEvent::RequestRepaint(window_id));
+                        },
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })
+            .expect("Could not create tooltip timer");
+
+        Self {
+            sender: Some(sender),
+            join_handle: Some(join_handle),
+        }
+    }
+
+    fn schedule(&self, delay: Duration) {
+        let Some(ref sender) = self.sender else {
+            return;
+        };
+        let _ = sender.send(Some(Instant::now() + delay));
+    }
+
+    fn cancel(&self) {
+        let Some(ref sender) = self.sender else {
+            return;
+        };
+        let _ = sender.send(None);
+    }
+}
+
+impl Drop for TooltipTimer {
+    fn drop(&mut self) {
+        let _ = self.sender.take();
+        if let Some(join_handle) = self.join_handle.take() {
+            let _ = join_handle.join();
+        }
+    }
+}
+
 pub struct HeadedWindow {
+    /// The [`EventLoopProxy`] for this [`HeadedWindow`].
+    event_loop_proxy: EventLoopProxy<AppEvent>,
     /// The egui interface that is responsible for showing the user interface elements of
     /// this headed `Window`.
     gui: RefCell<Gui>,
     screen_size: Size2D<u32, DeviceIndependentPixel>,
-    monitor: winit::monitor::MonitorHandle,
     webview_relative_mouse_point: Cell<Point2D<f32, DevicePixel>>,
     /// The inner size of the window in physical pixels which excludes OS decorations.
     /// It equals viewport size + (0, toolbar height).
     inner_size: Cell<PhysicalSize<u32>>,
     fullscreen: Cell<bool>,
+    fullscreen_from_document: Cell<bool>,
     device_pixel_ratio_override: Option<f32>,
     xr_window_poses: RefCell<Vec<Rc<XRWindowPose>>>,
     modifiers_state: Cell<ModifiersState>,
@@ -102,6 +168,8 @@ pub struct HeadedWindow {
     visible_input_method: Cell<Option<EmbedderControlId>>,
     /// The position of the mouse cursor after the most recent `MouseMove` event.
     last_mouse_position: Cell<Option<Point2D<f32, DeviceIndependentPixel>>>,
+
+    tooltip_timer: TooltipTimer,
 }
 
 impl HeadedWindow {
@@ -188,19 +256,26 @@ impl HeadedWindow {
         let gui = RefCell::new(Gui::new(
             &winit_window,
             event_loop,
-            event_loop_proxy,
+            event_loop_proxy.clone(),
             rendering_context.clone(),
             initial_url,
+            servoshell_preferences.device_pixel_ratio_override,
         ));
+
+        let tooltip_timer = TooltipTimer::new(
+            event_loop_proxy.clone(),
+            ServoShellWindowId::from(u64::from(winit_window.id())),
+        );
 
         debug!("Created window {:?}", winit_window.id());
         Rc::new(HeadedWindow {
+            event_loop_proxy,
             gui,
             winit_window,
             webview_relative_mouse_point: Cell::new(Point2D::zero()),
             fullscreen: Cell::new(false),
+            fullscreen_from_document: Cell::new(false),
             inner_size: Cell::new(inner_size),
-            monitor,
             screen_size,
             device_pixel_ratio_override: servoshell_preferences.device_pixel_ratio_override,
             xr_window_poses: RefCell::new(vec![]),
@@ -215,6 +290,7 @@ impl HeadedWindow {
             dialogs: Default::default(),
             visible_input_method: Default::default(),
             last_mouse_position: Default::default(),
+            tooltip_timer,
         })
     }
 
@@ -225,7 +301,7 @@ impl HeadedWindow {
     fn handle_keyboard_input(
         &self,
         state: Rc<RunningAppState>,
-        window: &ServoShellWindow,
+        window: &Rc<ServoShellWindow>,
         winit_event: KeyEvent,
     ) {
         // First, handle servoshell key bindings that are not overridable by, or visible to, the page.
@@ -264,6 +340,11 @@ impl HeadedWindow {
             return;
         }
 
+        // A primary or secondary mouse button event moves keyboard focus to the webview.
+        if button == MouseButton::Left || button == MouseButton::Right {
+            self.gui.borrow_mut().set_webview_widget_focused(true);
+        }
+
         if self
             .touch_event_simulator
             .as_ref()
@@ -276,9 +357,9 @@ impl HeadedWindow {
         }
 
         let mouse_button = match &button {
-            MouseButton::Left => ServoMouseButton::Left,
-            MouseButton::Right => ServoMouseButton::Right,
-            MouseButton::Middle => ServoMouseButton::Middle,
+            MouseButton::Left => ServoMouseButton::Primary,
+            MouseButton::Right => ServoMouseButton::Secondary,
+            MouseButton::Middle => ServoMouseButton::Auxiliary,
             MouseButton::Back => ServoMouseButton::Back,
             MouseButton::Forward => ServoMouseButton::Forward,
             MouseButton::Other(value) => ServoMouseButton::Other(*value),
@@ -331,7 +412,7 @@ impl HeadedWindow {
     fn handle_intercepted_key_bindings(
         &self,
         state: Rc<RunningAppState>,
-        window: &ServoShellWindow,
+        window: &Rc<ServoShellWindow>,
         key_event: &KeyboardEvent,
     ) -> bool {
         let Some(active_webview) = window.active_webview() else {
@@ -342,33 +423,6 @@ impl HeadedWindow {
         ShortcutMatcher::from_event(key_event.event.clone())
             .shortcut(CMD_OR_CONTROL, 'W', || {
                 window.close_webview(active_webview.id());
-            })
-            .shortcut(CMD_OR_CONTROL, 'P', || {
-                let rate = env::var("SAMPLING_RATE")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(10);
-                let duration = env::var("SAMPLING_DURATION")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(10);
-                active_webview.toggle_sampling_profiler(
-                    Duration::from_millis(rate),
-                    Duration::from_secs(duration),
-                );
-            })
-            .shortcut(CMD_OR_CONTROL, 'X', || {
-                active_webview
-                    .notify_input_event(InputEvent::EditingAction(servo::EditingActionEvent::Cut));
-            })
-            .shortcut(CMD_OR_CONTROL, 'C', || {
-                active_webview
-                    .notify_input_event(InputEvent::EditingAction(servo::EditingActionEvent::Copy));
-            })
-            .shortcut(CMD_OR_CONTROL, 'V', || {
-                active_webview.notify_input_event(InputEvent::EditingAction(
-                    servo::EditingActionEvent::Paste,
-                ));
             })
             .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::F9), || {
                 active_webview.capture_webrender();
@@ -438,10 +492,11 @@ impl HeadedWindow {
                 }
             })
             .shortcut(CMD_OR_CONTROL, 'T', || {
+                let url = Url::parse("servo:newtab")
+                    .expect("Should be able to unconditionally parse 'servo:newtab' as URL");
                 window.create_and_activate_toplevel_webview(
                     state.clone(),
-                    Url::parse("servo:newtab")
-                        .expect("Should be able to unconditionally parse 'servo:newtab' as URL"),
+                    TopLevelWebViewCreationRequest::WithUrl(url),
                 );
             })
             .shortcut(CMD_OR_CONTROL, 'Q', || state.schedule_exit())
@@ -468,17 +523,12 @@ impl HeadedWindow {
     fn show_ime(&self, control_id: EmbedderControlId, input_method: InputMethodControl) {
         self.visible_input_method.set(Some(control_id));
 
-        let position = input_method.position();
+        let position = input_method.position().to_f32();
+        let toolbar_height = (self.toolbar_height() * self.hidpi_scale_factor()).0;
         self.winit_window.set_ime_allowed(true);
         self.winit_window.set_ime_cursor_area(
-            LogicalPosition::new(
-                position.min.x,
-                position.min.y + (self.toolbar_height().0 as i32),
-            ),
-            LogicalSize::new(
-                position.max.x - position.min.x,
-                position.max.y - position.min.y,
-            ),
+            PhysicalPosition::new(position.min.x, position.min.y + toolbar_height),
+            PhysicalSize::new(position.width(), position.height()),
         );
     }
 
@@ -502,12 +552,7 @@ impl HeadedWindow {
         // cursor too, when all dialogs close. In general, we need a better cursor
         // management strategy.
         self.set_cursor(Cursor::Default);
-
-        let length = dialogs.len();
         dialogs.retain_mut(callback);
-        if length != dialogs.len() {
-            window.set_needs_repaint();
-        }
     }
 
     fn add_dialog(&self, webview_id: WebViewId, dialog: Dialog) {
@@ -543,33 +588,42 @@ impl HeadedWindow {
         window: Rc<ServoShellWindow>,
         event: WindowEvent,
     ) {
-        if event == WindowEvent::RedrawRequested {
-            // WARNING: do not defer painting or presenting to some later tick of the event
-            // loop or servoshell may become unresponsive! (servo#30312)
+        // Handle resize events first, so that any subsequent redrawing draws onto a buffer of the
+        // correct size.
+        let mut resized = false;
+        if let WindowEvent::Resized(new_inner_size) = event &&
+            self.inner_size.get() != new_inner_size
+        {
+            self.inner_size.set(new_inner_size);
+            self.window_rendering_context.resize(new_inner_size);
+            resized = true;
+        }
+
+        // If requested to redraw or resized, repaint as soon as possible, so that new buffer
+        // contents are available to the window manager.
+        if event == WindowEvent::RedrawRequested || resized {
             let mut gui = self.gui.borrow_mut();
             gui.update(&state, &window, self);
             gui.paint(&self.winit_window);
         }
 
-        let forward_mouse_event_to_egui = |point: Option<PhysicalPosition<f64>>| {
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            self.last_mouse_position.set(Some(
+                winit_position_to_euclid_point(position).to_f32() / self.hidpi_scale_factor(),
+            ));
+        }
+        let should_forward_mouse_event_to_egui = || {
+            // If a dialog is showing, it always captures all mouse events.
             if window
                 .active_webview()
                 .is_some_and(|webview| self.has_active_dialog_for_webview(webview.id()))
             {
                 return true;
             }
-
-            let Some(point) = point
-                .map(|point| {
-                    winit_position_to_euclid_point(point).to_f32() / self.hidpi_scale_factor()
-                })
-                .or(self.last_mouse_position.get())
-            else {
-                return true;
-            };
-
-            self.last_mouse_position.set(Some(point));
-            self.gui.borrow().is_in_egui_toolbar_rect(point)
+            // Otherwise, if the cursor is over the egui interface, forward the event.
+            self.last_mouse_position
+                .get()
+                .is_none_or(|point| self.gui.borrow().is_in_egui_toolbar_rect(point))
         };
 
         // Handle the event
@@ -597,8 +651,6 @@ impl HeadedWindow {
                 // the GUI, and present the new frame.
                 self.winit_window.request_redraw();
             },
-            WindowEvent::CursorMoved { position, .. }
-                if !forward_mouse_event_to_egui(Some(position)) => {},
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Forward,
@@ -615,163 +667,169 @@ impl HeadedWindow {
                 window.queue_user_interface_command(UserInterfaceCommand::Back);
                 consumed = true;
             },
-            WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. }
-                if !forward_mouse_event_to_egui(None) =>
-            {
-                self.gui.borrow().surrender_focus();
-            },
-            WindowEvent::KeyboardInput { .. } if !self.gui.borrow().has_keyboard_focus() => {
+            WindowEvent::KeyboardInput { .. } if self.gui.borrow().webview_widget_focused() => {
                 // Keyboard events should go to the WebView unless some other GUI
                 // component has keyboard focus.
+                //
+                // TODO: Release focus from the webview if keyboard focus moves past the beginning
+                // or end of the web contents.
             },
             ref event => {
+                if let WindowEvent::Focused(focused) = event {
+                    state.set_window_has_focus(window.clone(), *focused);
+
+                    if !focused {
+                        // If the window lost focus, update the gui so that if focus is in web
+                        // contents the webview widget can surrender focus to avoid a crash in
+                        // accesskit when on_window_event() is called below.
+                        //
+                        // If the window gained focus, we still need to wait a tick before
+                        // requesting focus on the webview widget, so skip it here.
+                        self.gui.borrow_mut().update(&state, &window, self);
+                    }
+                }
+
                 let response = self
                     .gui
                     .borrow_mut()
                     .on_window_event(&self.winit_window, event);
 
-                if let WindowEvent::Resized(_) = event {
-                    self.rebuild_user_interface(&state, &window);
-                }
-
-                if let WindowEvent::Focused(true) = event {
-                    state.handle_focused(window.clone());
-                }
-
                 if response.repaint && *event != WindowEvent::RedrawRequested {
                     self.winit_window.request_redraw();
                 }
 
-                // TODO how do we handle the tab key? (see doc for consumed)
-                // Note that servo doesn’t yet support tabbing through links and inputs
-                consumed = response.consumed;
+                // All CursorMoved events, even when forwarded to the WebView, are also
+                // forwarded to Gui (above). This is because egui needs to know when
+                // the mouse is moving in other parts of the view in order to properly
+                // hide tooltips.
+                if let WindowEvent::CursorMoved { .. } = event &&
+                    !should_forward_mouse_event_to_egui()
+                {
+                    consumed = false;
+                } else {
+                    consumed = response.consumed;
+                }
             },
         }
 
-        if !consumed {
-            // Make sure to handle early resize events even when there are no webviews yet
-            if let WindowEvent::Resized(new_inner_size) = event {
-                if self.inner_size.get() != new_inner_size {
-                    self.inner_size.set(new_inner_size);
-                    // This should always be set to inner size
-                    // because we are resizing `SurfmanRenderingContext`.
-                    // See https://github.com/servo/servo/issues/38369#issuecomment-3138378527
-                    self.window_rendering_context.resize(new_inner_size);
-                }
-            }
+        if !consumed && let Some(webview) = window.active_webview() {
+            match event {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    self.handle_keyboard_input(state, &window, event)
+                },
+                WindowEvent::ModifiersChanged(modifiers) => {
+                    self.modifiers_state.set(modifiers.state())
+                },
+                WindowEvent::MouseInput { state, button, .. } => {
+                    self.handle_mouse_button_event(&webview, button, state);
+                },
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.handle_mouse_move_event(&webview, position);
+                    if self.gui.borrow_mut().restart_pending_tooltip_delay() {
+                        self.tooltip_timer.schedule(TOOLTIP_DELAY);
+                    }
+                },
+                WindowEvent::CursorLeft { .. } => {
+                    let webview_rect: Rect<_, _> = webview.size().into();
+                    if webview_rect.contains(self.webview_relative_mouse_point.get()) {
+                        webview.notify_input_event(InputEvent::MouseLeftViewport(
+                            MouseLeftViewportEvent::default(),
+                        ));
+                    }
+                },
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let (delta_x, delta_y, mode) = match delta {
+                        MouseScrollDelta::LineDelta(delta_x, delta_y) => (
+                            (delta_x * LINE_WIDTH) as f64,
+                            (delta_y * LINE_HEIGHT) as f64,
+                            WheelMode::DeltaPixel,
+                        ),
+                        MouseScrollDelta::PixelDelta(delta) => {
+                            (delta.x, delta.y, WheelMode::DeltaPixel)
+                        },
+                    };
 
-            if let Some(webview) = window.active_webview() {
-                match event {
-                    WindowEvent::KeyboardInput { event, .. } => {
-                        self.handle_keyboard_input(state, &window, event)
-                    },
-                    WindowEvent::ModifiersChanged(modifiers) => {
-                        self.modifiers_state.set(modifiers.state())
-                    },
-                    WindowEvent::MouseInput { state, button, .. } => {
-                        self.handle_mouse_button_event(&webview, button, state);
-                    },
-                    WindowEvent::CursorMoved { position, .. } => {
-                        self.handle_mouse_move_event(&webview, position);
-                    },
-                    WindowEvent::CursorLeft { .. } => {
-                        let webview_rect: Rect<_, _> = webview.size().into();
-                        if webview_rect.contains(self.webview_relative_mouse_point.get()) {
-                            webview.notify_input_event(InputEvent::MouseLeftViewport(
-                                MouseLeftViewportEvent::default(),
-                            ));
+                    // Create wheel event before snapping to the major axis of movement
+                    let delta = WheelDelta {
+                        x: delta_x,
+                        y: delta_y,
+                        z: 0.0,
+                        mode,
+                    };
+                    let point = self.webview_relative_mouse_point.get();
+                    webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                        delta,
+                        point.into(),
+                        keyboard_modifiers_from_winit_modifiers(self.modifiers_state.get()),
+                    )));
+                },
+                WindowEvent::Touch(touch) => {
+                    webview.notify_input_event(InputEvent::Touch(TouchEvent::new(
+                        winit_phase_to_touch_event_type(touch.phase),
+                        TouchId(touch.id as i32),
+                        DevicePoint::new(touch.location.x as f32, touch.location.y as f32).into(),
+                        TouchPointerType::Touch,
+                    )));
+                },
+                WindowEvent::PinchGesture { delta, .. } => {
+                    webview.adjust_pinch_zoom(
+                        delta as f32 + 1.0,
+                        self.webview_relative_mouse_point.get(),
+                    );
+                },
+                WindowEvent::CloseRequested => {
+                    window.schedule_close();
+                },
+                WindowEvent::ThemeChanged(theme) => {
+                    webview.notify_theme_change(match theme {
+                        winit::window::Theme::Light => Theme::Light,
+                        winit::window::Theme::Dark => Theme::Dark,
+                    });
+                },
+                WindowEvent::Ime(ime) => match ime {
+                    Ime::Enabled => {},
+                    Ime::Preedit(text, range) => {
+                        // TODO: this naively filters out empty preedits. We have to do this because
+                        // winit sends an empty preedit before a commit, which we don't want to send
+                        // to the webview. However, empty preedits are also used for cancelations,
+                        // which we do want to send to Servo. Right now, winit provides no means to
+                        // distinguish synthetic, pre-commit preedits and actual cancelations. This
+                        // should be resolved in winit 0.31.0
+                        // See: https://github.com/rust-windowing/winit/pull/4768
+                        if !text.is_empty() {
+                            webview
+                                .notify_input_event(InputEvent::Ime(ImeEvent::Update(text, range)));
                         }
                     },
-                    WindowEvent::MouseWheel { delta, .. } => {
-                        let (delta_x, delta_y, mode) = match delta {
-                            MouseScrollDelta::LineDelta(delta_x, delta_y) => (
-                                (delta_x * LINE_WIDTH) as f64,
-                                (delta_y * LINE_HEIGHT) as f64,
-                                WheelMode::DeltaPixel,
-                            ),
-                            MouseScrollDelta::PixelDelta(delta) => {
-                                (delta.x, delta.y, WheelMode::DeltaPixel)
-                            },
-                        };
-
-                        // Create wheel event before snapping to the major axis of movement
-                        let delta = WheelDelta {
-                            x: delta_x,
-                            y: delta_y,
-                            z: 0.0,
-                            mode,
-                        };
-                        let point = self.webview_relative_mouse_point.get();
-                        webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
-                            delta,
-                            point.into(),
-                        )));
+                    Ime::Commit(text) => {
+                        webview.notify_input_event(InputEvent::Ime(ImeEvent::Commit(text)));
                     },
-                    WindowEvent::Touch(touch) => {
-                        webview.notify_input_event(InputEvent::Touch(TouchEvent::new(
-                            winit_phase_to_touch_event_type(touch.phase),
-                            TouchId(touch.id as i32),
-                            DevicePoint::new(touch.location.x as f32, touch.location.y as f32)
-                                .into(),
-                        )));
+                    Ime::Disabled => {
+                        // There are two reasons we receive this message from winit:
+                        //
+                        // 1. The user dismissed the IME. In that case we want to inform Servo
+                        //    so it can unfocus the current editable element.
+                        // 2. Servo changed focus and requested that we dismiss the IME, which
+                        //    in turn triggers this message. We know this is the case when we don't
+                        //    expect any IME to be open and shouldn't send any more messages to
+                        //    Servo as it might cause unexpected blurring of the newly focused
+                        //    element.
+                        if self.visible_input_method.take().is_some() {
+                            webview.notify_input_event(InputEvent::Ime(ImeEvent::Dismissed));
+                        }
                     },
-                    WindowEvent::PinchGesture { delta, .. } => {
-                        webview.adjust_pinch_zoom(
-                            delta as f32 + 1.0,
-                            self.webview_relative_mouse_point.get(),
+                },
+                WindowEvent::DroppedFile(dropped_file) => {
+                    if let Ok(url) = Url::from_file_path(&dropped_file) {
+                        webview.load(url);
+                    } else {
+                        log::error!(
+                            "Failed to create URL for dropped file ({})",
+                            dropped_file.display()
                         );
-                    },
-                    WindowEvent::CloseRequested => {
-                        window.schedule_close();
-                    },
-                    WindowEvent::ThemeChanged(theme) => {
-                        webview.notify_theme_change(match theme {
-                            winit::window::Theme::Light => Theme::Light,
-                            winit::window::Theme::Dark => Theme::Dark,
-                        });
-                    },
-                    WindowEvent::Ime(ime) => match ime {
-                        Ime::Enabled => {
-                            webview.notify_input_event(InputEvent::Ime(ImeEvent::Composition(
-                                servo::CompositionEvent {
-                                    state: servo::CompositionState::Start,
-                                    data: String::new(),
-                                },
-                            )));
-                        },
-                        Ime::Preedit(text, _) => {
-                            webview.notify_input_event(InputEvent::Ime(ImeEvent::Composition(
-                                servo::CompositionEvent {
-                                    state: servo::CompositionState::Update,
-                                    data: text,
-                                },
-                            )));
-                        },
-                        Ime::Commit(text) => {
-                            webview.notify_input_event(InputEvent::Ime(ImeEvent::Composition(
-                                servo::CompositionEvent {
-                                    state: servo::CompositionState::End,
-                                    data: text,
-                                },
-                            )));
-                        },
-                        Ime::Disabled => {
-                            // There are two reasons we receive this message from winit:
-                            //
-                            // 1. The user dismissed the IME. In that case we want to inform Servo
-                            //    so it can unfocus the current editable element.
-                            // 2. Servo changed focus and requested that we dismiss the IME, which
-                            //    in turn triggers this message. We know this is the case when we don't
-                            //    expect any IME to be open and shouldn't send any more messages to
-                            //    Servo as it might cause unexpected blurring of the newly focused
-                            //    element.
-                            if self.visible_input_method.take().is_some() {
-                                webview.notify_input_event(InputEvent::Ime(ImeEvent::Dismissed));
-                            }
-                        },
-                    },
-                    _ => {},
-                }
+                    }
+                },
+                _ => {},
             }
         }
     }
@@ -784,7 +842,7 @@ impl HeadedWindow {
                 },
                 egui_winit::accesskit_winit::WindowEvent::ActionRequested(req) => {
                     if req.target_tree != accesskit::TreeId::ROOT {
-                        // TODO(#4344): Forward action to Servo
+                        state.servo.forward_accessibility_action(req.clone());
                     }
                 },
                 egui_winit::accesskit_winit::WindowEvent::AccessibilityDeactivated => {
@@ -801,9 +859,17 @@ impl HeadedWindow {
             }
         }
     }
+
+    pub(crate) fn is_fullscreen_from_document(&self) -> bool {
+        self.fullscreen_from_document.get()
+    }
 }
 
 impl PlatformWindow for HeadedWindow {
+    fn platform_manages_focus(&self) -> bool {
+        true
+    }
+
     fn as_headed_window(&self) -> Option<&Self> {
         Some(self)
     }
@@ -840,10 +906,6 @@ impl PlatformWindow for HeadedWindow {
             .unwrap_or_else(|| self.device_hidpi_scale_factor())
     }
 
-    fn rebuild_user_interface(&self, state: &RunningAppState, window: &ServoShellWindow) {
-        self.gui.borrow_mut().update(state, window, self);
-    }
-
     fn update_user_interface_state(&self, _: &RunningAppState, window: &ServoShellWindow) -> bool {
         let title = window
             .active_webview()
@@ -862,17 +924,8 @@ impl PlatformWindow for HeadedWindow {
         self.gui.borrow_mut().update_webview_data(window)
     }
 
-    fn request_repaint(&self, window: &ServoShellWindow) {
+    fn request_repaint(&self, _: &ServoShellWindow) {
         self.winit_window.request_redraw();
-
-        // FIXME: This is a workaround for dialogs, which do not seem to animate, unless we
-        // constantly repaint the egui scene.
-        if window
-            .active_webview()
-            .is_some_and(|webview| self.has_active_dialog_for_webview(webview.id()))
-        {
-            window.set_needs_repaint();
-        }
     }
 
     fn request_resize(&self, _: &WebView, new_outer_size: DeviceIntSize) -> Option<DeviceIntSize> {
@@ -881,8 +934,8 @@ impl PlatformWindow for HeadedWindow {
         let inner_size = self.winit_window.inner_size();
         let outer_size = self.winit_window.outer_size();
         let decoration_size: DeviceIntSize = Size2D::new(
-            outer_size.height - inner_size.height,
             outer_size.width - inner_size.width,
+            outer_size.height - inner_size.height,
         )
         .cast();
 
@@ -903,6 +956,13 @@ impl PlatformWindow for HeadedWindow {
                 new_inner_size.height,
             ))
             .map(|resulting_size| {
+                // `Some` means that winit applied the resize synchronously, in which case it may
+                // not emit a subsequent `WindowEvent::Resized`.
+                if self.inner_size.get() != resulting_size {
+                    self.inner_size.set(resulting_size);
+                    self.window_rendering_context.resize(resulting_size);
+                }
+
                 DeviceIntSize::new(
                     resulting_size.width as i32 + decoration_size.width,
                     resulting_size.height as i32 + decoration_size.height,
@@ -933,16 +993,20 @@ impl PlatformWindow for HeadedWindow {
     }
 
     fn set_fullscreen(&self, state: bool) {
+        let monitor = self
+            .winit_window()
+            .current_monitor()
+            .or_else(|| self.winit_window.available_monitors().nth(0))
+            .expect("No monitor detected");
         if self.fullscreen.get() != state {
             self.winit_window.set_fullscreen(if state {
-                Some(winit::window::Fullscreen::Borderless(Some(
-                    self.monitor.clone(),
-                )))
+                Some(winit::window::Fullscreen::Borderless(Some(monitor)))
             } else {
                 None
             });
         }
         self.fullscreen.set(state);
+        self.fullscreen_from_document.set(state);
     }
 
     fn get_fullscreen(&self) -> bool {
@@ -1070,10 +1134,6 @@ impl PlatformWindow for HeadedWindow {
             });
     }
 
-    fn focus(&self) {
-        self.winit_window.focus_window();
-    }
-
     fn has_platform_focus(&self) -> bool {
         self.winit_window.has_focus()
     }
@@ -1082,40 +1142,40 @@ impl PlatformWindow for HeadedWindow {
         let control_id = embedder_control.id();
         match embedder_control {
             EmbedderControl::SelectElement(prompt) => {
-                // FIXME: Reading the toolbar height is needed here to properly position the select dialog.
-                // But if the toolbar height changes while the dialog is open then the position won't be updated
-                let offset = self.gui.borrow().toolbar_height();
-                self.add_dialog(
-                    webview_id,
-                    Dialog::new_select_element_dialog(prompt, offset),
-                );
+                self.add_dialog(webview_id, Dialog::new_select_element_dialog(prompt));
             },
             EmbedderControl::ColorPicker(color_picker) => {
-                // FIXME: Reading the toolbar height is needed here to properly position the select dialog.
-                // But if the toolbar height changes while the dialog is open then the position won't be updated
-                let offset = self.gui.borrow().toolbar_height();
-                self.add_dialog(
-                    webview_id,
-                    Dialog::new_color_picker_dialog(color_picker, offset),
-                );
+                self.add_dialog(webview_id, Dialog::new_color_picker_dialog(color_picker));
             },
             EmbedderControl::InputMethod(input_method_control) => {
                 self.show_ime(control_id, input_method_control);
             },
             EmbedderControl::FilePicker(file_picker) => {
-                self.add_dialog(webview_id, Dialog::new_file_dialog(file_picker));
+                let waker = RepaintEventLoopWaker::new(self.event_loop_proxy.clone(), self.id());
+                self.add_dialog(
+                    webview_id,
+                    Dialog::new_file_dialog(file_picker, &self.winit_window, waker),
+                );
             },
             EmbedderControl::SimpleDialog(simple_dialog) => {
                 self.add_dialog(webview_id, Dialog::new_simple_dialog(simple_dialog));
             },
             EmbedderControl::ContextMenu(prompt) => {
-                let offset = self.gui.borrow().toolbar_height();
-                self.add_dialog(webview_id, Dialog::new_context_menu(prompt, offset));
+                self.add_dialog(webview_id, Dialog::new_context_menu(prompt));
+            },
+            EmbedderControl::Tooltip(tooltip_control) => {
+                self.gui
+                    .borrow_mut()
+                    .show_tooltip(webview_id, &tooltip_control);
+                self.tooltip_timer.schedule(TOOLTIP_DELAY);
             },
         }
     }
 
     fn hide_embedder_control(&self, webview_id: WebViewId, embedder_control_id: EmbedderControlId) {
+        if self.gui.borrow_mut().hide_tooltip(embedder_control_id) {
+            self.tooltip_timer.cancel();
+        }
         if self.visible_input_method.get() == Some(embedder_control_id) {
             self.visible_input_method.set(None);
             self.winit_window.set_ime_allowed(false);
@@ -1152,6 +1212,13 @@ impl PlatformWindow for HeadedWindow {
 
     fn dismiss_embedder_controls_for_webview(&self, webview_id: WebViewId) {
         self.dialogs.borrow_mut().remove(&webview_id);
+        if self
+            .gui
+            .borrow_mut()
+            .dismiss_tooltips_for_webview(webview_id)
+        {
+            self.tooltip_timer.cancel();
+        }
     }
 
     fn show_console_message(&self, level: servo::ConsoleLogLevel, message: &str) {
@@ -1330,6 +1397,7 @@ impl TouchEventSimulator {
                 TouchEventType::Down,
                 TouchId(0),
                 point.into(),
+                TouchPointerType::Touch,
             )));
             self.left_mouse_button_down.set(true);
         } else if action == ElementState::Released {
@@ -1337,6 +1405,7 @@ impl TouchEventSimulator {
                 TouchEventType::Up,
                 TouchId(0),
                 point.into(),
+                TouchPointerType::Touch,
             )));
             self.left_mouse_button_down.set(false);
         }
@@ -1357,6 +1426,7 @@ impl TouchEventSimulator {
             TouchEventType::Move,
             TouchId(0),
             point.into(),
+            TouchPointerType::Touch,
         )));
         true
     }

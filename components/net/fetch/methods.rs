@@ -8,26 +8,25 @@ use std::{io, mem, str};
 
 use base64::Engine as _;
 use base64::engine::general_purpose;
+use bytes::Bytes;
 use content_security_policy as csp;
-use crossbeam_channel::Sender;
-use devtools_traits::DevtoolsControlMsg;
 use embedder_traits::resources::{self, Resource};
 use headers::{AccessControlExposeHeaders, ContentType, HeaderMapExt};
 use http::header::{self, HeaderMap, HeaderName, RANGE};
 use http::{HeaderValue, Method, StatusCode};
-use ipc_channel::ipc::{self, IpcSender};
+use ipc_channel::ipc;
 use log::{debug, trace, warn};
 use malloc_size_of_derive::MallocSizeOf;
 use mime::{self, Mime};
 use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
 use net_traits::filemanager_thread::{FileTokenCheck, RelativePos};
 use net_traits::http_status::HttpStatus;
-use net_traits::policy_container::{PolicyContainer, RequestPolicyContainer};
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CredentialsMode, Destination, Initiator,
-    InsecureRequestsPolicy, Origin, ParserMetadata, RedirectMode, Referrer, Request, RequestBody,
-    RequestId, RequestMode, ResponseTainting, is_cors_safelisted_method,
-    is_cors_safelisted_request_header,
+    InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
+    Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
+    is_cors_safelisted_method, is_cors_safelisted_request_header,
 };
 use net_traits::response::{Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
@@ -36,47 +35,53 @@ use net_traits::{
     WebSocketNetworkEvent, set_default_accept_language,
 };
 use parking_lot::Mutex;
+use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use rustc_hash::FxHashMap;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
-use servo_url::{Host, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
+use servo_url::{Host, ImmutableOrigin, ServoUrl};
+use tokio::sync::futures::OwnedNotified;
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+use tokio::sync::{Mutex as TokioMutex, Notify, watch};
 
 use crate::connector::CACertificates;
+#[cfg(feature = "devtools")]
+use crate::devtools::{DevtoolsBodyBuffer, body_for_devtools};
 use crate::devtools::{
     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
 };
-use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::{
     ConsumePreloadedResources, FetchParams, SharedPreloadedResources,
 };
 use crate::filemanager_thread::FileManager;
-use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, set_default_accept};
+use crate::http_loader::{
+    BackpressureGuard, HttpState, determine_requests_referrer, http_fetch, set_default_accept,
+};
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::is_response_integrity_valid;
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone)]
 pub enum Data {
-    Payload(Vec<u8>),
+    Payload(bytes::Bytes, Option<BackpressureGuard>),
+    ContentLength(usize),
     Done,
     Cancelled,
     Error(NetworkError),
 }
 
 pub struct WebSocketChannel {
-    pub sender: IpcSender<WebSocketNetworkEvent>,
+    pub sender: ProfileGenericCallback<WebSocketNetworkEvent>,
     pub receiver: Option<CallbackSetter<WebSocketDomAction>>,
 }
 
 impl WebSocketChannel {
     pub fn new(
-        sender: IpcSender<WebSocketNetworkEvent>,
+        sender: ProfileGenericCallback<WebSocketNetworkEvent>,
         receiver: Option<CallbackSetter<WebSocketDomAction>>,
     ) -> Self {
         Self { sender, receiver }
@@ -98,12 +103,13 @@ pub type SharedInflightKeepAliveRecords =
 pub struct FetchContext {
     pub state: Arc<HttpState>,
     pub user_agent: String,
-    pub devtools_chan: Option<Sender<DevtoolsControlMsg>>,
+    #[cfg(feature = "devtools")]
+    pub devtools_chan: Option<crossbeam_channel::Sender<devtools_traits::DevtoolsControlMsg>>,
     pub filemanager: FileManager,
     pub file_token: FileTokenCheck,
     pub request_interceptor: Arc<TokioMutex<RequestInterceptor>>,
     pub cancellation_listener: Arc<CancellationListener>,
-    pub timing: ResourceFetchTimingContainer,
+    pub backpressure_listener: Option<BackpressureListener>,
     pub protocols: Arc<ProtocolRegistry>,
     pub websocket_chan: Option<Arc<Mutex<WebSocketChannel>>>,
     pub ca_certificates: CACertificates<'static>,
@@ -112,9 +118,12 @@ pub struct FetchContext {
     pub in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
 }
 
+pub type BackpressureListener = watch::Receiver<u64>;
+
 #[derive(Default)]
 pub struct CancellationListener {
     cancelled: AtomicBool,
+    notify: Arc<Notify>,
 }
 
 impl CancellationListener {
@@ -122,8 +131,22 @@ impl CancellationListener {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed)
+    /// Returns a Tokio OwnedNotified which completes after cancellation.
+    /// The OwnedNotified is guaranteed to complete immediately if this listener
+    /// has already been cancelled.
+    pub(crate) fn cancellation_notified(self: Arc<Self>) -> OwnedNotified {
+        let future = self.notify.clone().notified_owned();
+        // If this CancellationListener is already cancelled, immediately notify the
+        // newly created OwnedNotified
+        if self.cancelled() {
+            self.notify.notify_waiters();
+        }
+        future
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
     }
 }
 
@@ -176,26 +199,29 @@ pub type DoneChannel = Option<(TokioSender<Data>, TokioReceiver<Data>)>;
 
 /// [Fetch](https://fetch.spec.whatwg.org#concept-fetch)
 pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext) -> Response {
-    // Steps 7,4 of https://w3c.github.io/resource-timing/#processing-model
-    // rev order okay since spec says they're equal - https://w3c.github.io/resource-timing/#dfn-starttime
-    context.timing.set_attributes(&[
+    // Step 7. Let timingInfo be a new fetch timing info whose start time
+    // and post-redirect start time are the coarsened shared current time
+    // given crossOriginIsolatedCapability,
+    // and render-blocking is set to request’s render-blocking.
+    let timing_info: ResourceFetchTimingContainer =
+        ResourceFetchTiming::new(request.timing_type()).into();
+
+    timing_info.set_attributes(&[
         ResourceAttribute::FetchStart,
         ResourceAttribute::StartTime(ResourceTimeValue::FetchStart),
     ]);
-    fetch_with_cors_cache(request, &mut CorsCache::default(), target, context).await
-}
 
-/// Continuation of fetch from step 8.
-///
-/// <https://fetch.spec.whatwg.org#concept-fetch>
-pub async fn fetch_with_cors_cache(
-    request: Request,
-    cache: &mut CorsCache,
-    target: Target<'_>,
-    context: &FetchContext,
-) -> Response {
-    // Step 8. Let fetchParams be a new fetch params whose request is request
-    let mut fetch_params = FetchParams::new(request);
+    // Step 8. Let fetchParams be a new fetch params whose request is request,
+    // timing info is timingInfo,
+    // process request body chunk length is processRequestBodyChunkLength,
+    // process request end-of-body is processRequestEndOfBody,
+    // process early hints response is processEarlyHintsResponse,
+    // process response is processResponse,
+    // process response consume body is processResponseConsumeBody,
+    // process response end-of-body is processResponseEndOfBody,
+    // task destination is taskDestination,
+    // and cross-origin isolated capability is crossOriginIsolatedCapability.
+    let mut fetch_params = FetchParams::new(request, timing_info);
     // Each net side fetch invocation owns closing its local deserialized request-body sender state
     // once this function returns, even if navigation redirect replay later starts a new fetch with
     // a fresh "RequestBody" copy.
@@ -278,7 +304,7 @@ pub async fn fetch_with_cors_cache(
     let request_id = request.id;
 
     // Step 17: Run main fetch given fetchParams.
-    let response = main_fetch(&mut fetch_params, cache, false, target, &mut None, context).await;
+    let response = main_fetch(&mut fetch_params, false, target, &mut None, context).await;
 
     if transfers_request_body_stream_to_later_manual_redirect(&fetch_params.request, &response) {
         request_body_stream_closer.disarm();
@@ -300,6 +326,9 @@ pub async fn fetch_with_cors_cache(
 }
 
 pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::Request> {
+    if request.is_internal_request == InternalRequest::Yes {
+        return None;
+    }
     let origin = match &request.origin {
         Origin::Client => return None,
         Origin::Origin(origin) => origin,
@@ -395,7 +424,6 @@ fn should_response_be_blocked_by_csp(
 /// [Main fetch](https://fetch.spec.whatwg.org/#concept-main-fetch)
 pub async fn main_fetch(
     fetch_params: &mut FetchParams,
-    cache: &mut CorsCache,
     recursive_flag: bool,
     target: Target<'_>,
     done_chan: &mut DoneChannel,
@@ -426,24 +454,25 @@ pub async fn main_fetch(
     }
 
     // The request should have a valid policy_container associated with it.
-    let policy_container = match &request.policy_container {
-        RequestPolicyContainer::Client => unreachable!(),
-        RequestPolicyContainer::PolicyContainer(container) => container.to_owned(),
-    };
+    // Step 4. Run report Content Security Policy violations for request.
     let csp_request = convert_request_to_csp_request(request);
     if let Some(csp_request) = csp_request.as_ref() {
         // Step 2.2.
-        let violations = report_violations_for_request_by_csp(csp_request, &policy_container);
+        let violations = report_violations_for_request_by_csp(
+            csp_request,
+            request
+                .policy_container
+                .policy_container()
+                .expect("Always has a valid policycontainer"),
+        );
 
         if !violations.is_empty() {
             target.process_csp_violations(request, violations);
         }
     };
 
-    // Step 3.
-    // TODO: handle request abort.
-
-    // Step 4. Upgrade request to a potentially trustworthy URL, if appropriate.
+    // Step 5. Upgrade request to a potentially trustworthy URL, if appropriate.
+    // Step 6. Upgrade a mixed content request to a potentially trustworthy URL, if appropriate.
     if should_upgrade_request_to_potentially_trustworthy(request, context) ||
         should_upgrade_mixed_content_request(request, &context.protocols)
     {
@@ -464,19 +493,29 @@ pub async fn main_fetch(
                 .unwrap();
         }
     } else {
+        let insecure_requests_policy = request
+            .client
+            .as_ref()
+            .map(|client| client.insecure_requests_policy);
         trace!(
             "not upgrading {} targeting {:?} with {:?}",
             request.current_url(),
             request.destination,
-            request.insecure_requests_policy
+            insecure_requests_policy
         );
     }
     if let Some(csp_request) = csp_request.as_ref() {
         // Step 7. If should request be blocked due to a bad port, should fetching request be blocked
         // as mixed content, or should request be blocked by Content Security Policy returns blocked,
         // then set response to a network error.
-        let (check_result, violations) =
-            should_request_be_blocked_by_csp(csp_request, &policy_container);
+
+        let (check_result, violations) = should_request_be_blocked_by_csp(
+            csp_request,
+            request
+                .policy_container
+                .policy_container()
+                .expect("Always has a valid policy container"),
+        );
 
         if !violations.is_empty() {
             target.process_csp_violations(request, violations);
@@ -497,9 +536,15 @@ pub async fn main_fetch(
     // Step 8: If request’s referrer policy is the empty string, then set request’s referrer policy
     // to request’s policy container’s referrer policy.
     if request.referrer_policy == ReferrerPolicy::EmptyString {
-        request.referrer_policy = policy_container.get_referrer_policy();
+        request.referrer_policy = request
+            .policy_container
+            .policy_container()
+            .expect("Always has a valid policycontainer")
+            .get_referrer_policy();
     }
 
+    // Step 9, If request’s referrer is not "no-referrer", then set request’s referrer to the result
+    // of invoking determine request’s referrer.
     let referrer_url = match mem::replace(&mut request.referrer, Referrer::NoReferrer) {
         Referrer::NoReferrer => None,
         Referrer::ReferrerUrl(referrer_source) | Referrer::Client(referrer_source) => {
@@ -513,9 +558,6 @@ pub async fn main_fetch(
     };
     request.referrer = referrer_url.map_or(Referrer::NoReferrer, Referrer::ReferrerUrl);
 
-    // Step 9.
-    // TODO: handle FTP URLs.
-
     // Step 10.
     context
         .state
@@ -523,7 +565,7 @@ pub async fn main_fetch(
         .read()
         .apply_hsts_rules(request.current_url_mut());
 
-    // Step 11.
+    // Step 11. If recursive is false, then run the remaining steps in parallel.
     // Not applicable: see fetch_async.
 
     let current_url = request.current_url();
@@ -534,14 +576,14 @@ pub async fn main_fetch(
         .request_interceptor
         .lock()
         .await
-        .intercept_request(request, &mut response, context)
+        .intercept_request(request, &mut response, &fetch_params.timing_info)
         .await;
 
     let mut response = match response {
         Some(response) => response,
+        // Step 12. If response is null, then set response to the result
+        // of running the steps corresponding to the first matching statement:
         None => {
-            // Step 12. If response is null, then set response to the result
-            // of running the steps corresponding to the first matching statement:
             let same_origin = if let Origin::Origin(ref origin) = request.origin {
                 *origin == request.current_url_with_blob_claim().origin()
             } else {
@@ -578,7 +620,7 @@ pub async fn main_fetch(
                 request.response_tainting = ResponseTainting::Basic;
 
                 // Substep 2. Return the result of running scheme fetch given fetchParams.
-                scheme_fetch(fetch_params, cache, target, done_chan, context).await
+                scheme_fetch(fetch_params, target, done_chan, context).await
             } else if request.mode == RequestMode::SameOrigin {
                 Response::network_error(NetworkError::CrossOriginResponse)
             } else if request.mode == RequestMode::NoCors {
@@ -590,7 +632,7 @@ pub async fn main_fetch(
                     request.response_tainting = ResponseTainting::Opaque;
 
                     // Substep 3. Return the result of running scheme fetch given fetchParams.
-                    scheme_fetch(fetch_params, cache, target, done_chan, context).await
+                    scheme_fetch(fetch_params, target, done_chan, context).await
                 }
             } else if !matches!(current_scheme, "http" | "https") {
                 Response::network_error(NetworkError::UnsupportedScheme)
@@ -601,41 +643,32 @@ pub async fn main_fetch(
                             !is_cors_safelisted_request_header(&name, &value)
                         })))
             {
-                // Substep 1.
+                // Substep 1. Set request’s response tainting to "cors".
                 request.response_tainting = ResponseTainting::CorsTainting;
-                // Substep 2.
-                let response = http_fetch(
-                    fetch_params,
-                    cache,
-                    true,
-                    true,
-                    false,
-                    target,
-                    done_chan,
-                    context,
-                )
-                .await;
-                // Substep 3.
-                if response.is_network_error() {
-                    // TODO clear cache entries using request
+
+                let origin = request.origin.clone();
+                let url = request.current_url();
+
+                // Substep 2. Let corsWithPreflightResponse be the result of running override fetch
+                // given "http-fetch", fetchParams, and true.
+                let cors_with_preflight_response =
+                    http_fetch(fetch_params, true, true, false, target, done_chan, context).await;
+                // Substep 3. If corsWithPreflightResponse is a network error, then clear cache entries using request.
+                if cors_with_preflight_response.is_network_error() {
+                    context
+                        .state
+                        .cors_cache
+                        .write()
+                        .clear_entries_for_origin_and_url(&origin, &url);
                 }
-                // Substep 4.
-                response
+                // Substep 4. Return corsWithPreflightResponse.
+                cors_with_preflight_response
             } else {
-                // Substep 1.
+                // Substep 1. Set request’s response tainting to "cors".
                 request.response_tainting = ResponseTainting::CorsTainting;
-                // Substep 2.
-                http_fetch(
-                    fetch_params,
-                    cache,
-                    true,
-                    false,
-                    false,
-                    target,
-                    done_chan,
-                    context,
-                )
-                .await
+
+                // Substep 2. Return the result of running override fetch given "http-fetch" and fetchParams.
+                http_fetch(fetch_params, true, false, false, target, done_chan, context).await
             }
         },
     };
@@ -649,7 +682,7 @@ pub async fn main_fetch(
     let request = &mut fetch_params.request;
 
     // Step 14. If response is not a network error and response is not a filtered response, then:
-    let mut response = if !response.is_network_error() && response.internal_response.is_none() {
+    if !response.is_network_error() && response.internal_response.is_none() {
         // Step 14.1 If request’s response tainting is "cors", then:
         if request.response_tainting == ResponseTainting::CorsTainting {
             // Step 14.1.1 Let headerNames be the result of extracting header list values given
@@ -658,24 +691,25 @@ pub async fn main_fetch(
                 .headers
                 .typed_get::<AccessControlExposeHeaders>()
                 .map(|v| v.iter().collect());
-            match header_names {
-                // Subsubstep 2.
-                Some(ref list)
-                    if request.credentials_mode != CredentialsMode::Include &&
-                        list.iter().any(|header| header == "*") =>
+
+            if let Some(ref list) = header_names {
+                // Step 14.1.2. If request’s credentials mode is not "include" and headerNames
+                // contains `*`, then set response’s CORS-exposed header-name list to all unique
+                // header names in response’s header list.
+                if request.credentials_mode != CredentialsMode::Include &&
+                    list.iter().any(|header| header == "*")
                 {
                     response.cors_exposed_header_name_list = response
                         .headers
                         .iter()
                         .map(|(name, _)| name.as_str().to_owned())
                         .collect();
-                },
-                // Subsubstep 3.
-                Some(list) => {
+                } else {
+                    // Step 14.1.3. Otherwise, if headerNames is non-null or failure, then set
+                    // response’s CORS-exposed header-name list to headerNames.
                     response.cors_exposed_header_name_list =
                         list.iter().map(|h| h.as_str().to_owned()).collect();
-                },
-                _ => (),
+                }
             }
         }
 
@@ -686,10 +720,8 @@ pub async fn main_fetch(
             ResponseTainting::CorsTainting => ResponseType::Cors,
             ResponseTainting::Opaque => ResponseType::Opaque,
         };
-        response.to_filtered(response_type)
-    } else {
-        response
-    };
+        response = response.to_filtered(response_type);
+    }
 
     let internal_error = {
         // Tests for steps 17 and 18, before step 15 for borrowing concerns.
@@ -701,8 +733,14 @@ pub async fn main_fetch(
         let should_replace_with_mixed_content = !response_is_network_error &&
             should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
-            let (check_result, violations) =
-                should_response_be_blocked_by_csp(&csp_request, &response, &policy_container);
+            let (check_result, violations) = should_response_be_blocked_by_csp(
+                &csp_request,
+                &response,
+                request
+                    .policy_container
+                    .policy_container()
+                    .expect("Always has a valid policy container"),
+            );
             if !violations.is_empty() {
                 target.process_csp_violations(request, violations);
             }
@@ -717,7 +755,7 @@ pub async fn main_fetch(
 
         // Step 15. Let internalResponse be response, if response is a network error;
         // otherwise response’s internal response.
-        let response_type = response.response_type.clone(); // Needed later after the mutable borrow
+        let response_is_opaque = response.response_type == ResponseType::Opaque;
         let internal_response = if let Some(error_response) = network_error_response.as_mut() {
             error_response
         } else {
@@ -736,7 +774,13 @@ pub async fn main_fetch(
         // Step 17. Set internalResponse’s redirect taint to request’s redirect-taint.
         internal_response.redirect_taint = request.redirect_taint_for_request();
 
-        // Step 19. If response is not a network error and any of the following returns blocked
+        // TODO Step 18. If request is a navigation request, then set internalResponse’s navigation
+        // timing allow values list to a clone of request’s navigation timing allow values list.
+
+        // TODO Step 19. If request’s timing allow failed flag is unset, then set internalResponse’s
+        // timing allow passed flag.
+
+        // Step 20. If response is not a network error and any of the following returns blocked
         // * should internalResponse to request be blocked as mixed content
         // * should internalResponse to request be blocked by Content Security Policy
         // * should internalResponse to request be blocked due to its MIME type
@@ -762,14 +806,14 @@ pub async fn main_fetch(
             internal_response
         };
 
-        // Step 20. If response’s type is "opaque", internalResponse’s status is 206, internalResponse’s
-        // range-requested flag is set, and request’s header list does not contain `Range`, then set
-        // response and internalResponse to a network error.
+        // Step 21. If response’s type is "opaque", internalResponse’s status is a range status,
+        // internalResponse’s range-requested flag is set, and request’s header list does not
+        // contain `Range`, then set response and internalResponse to a network error.
         // Also checking if internal response is a network error to prevent crash from attemtping to
         // read status of a network error if we blocked the request above.
         let internal_response = if !internal_response.is_network_error() &&
-            response_type == ResponseType::Opaque &&
-            internal_response.status.code() == StatusCode::PARTIAL_CONTENT &&
+            response_is_opaque &&
+            internal_response.status.is_a_range_status() &&
             internal_response.range_requested &&
             !request.headers.contains_key(RANGE)
         {
@@ -781,7 +825,7 @@ pub async fn main_fetch(
             internal_response
         };
 
-        // Step 21. If response is not a network error and either request’s method is `HEAD` or `CONNECT`,
+        // Step 22. If response is not a network error and either request’s method is `HEAD` or `CONNECT`,
         // or internalResponse’s status is a null body status, set internalResponse’s body to null and
         // disregard any enqueuing toward it (if any).
         // NOTE: We check `internal_response` since we did not mutate `response` in the previous steps.
@@ -800,11 +844,9 @@ pub async fn main_fetch(
     };
 
     // Execute deferred rebinding of response.
-    let mut response = if let Some(error) = internal_error {
-        Response::network_error(error)
-    } else {
-        response
-    };
+    if let Some(error) = internal_error {
+        response = Response::network_error(error);
+    }
 
     // Step 19. If response is not a network error and any of the following returns blocked
     let mut response_loaded = false;
@@ -885,14 +927,27 @@ async fn wait_for_response(
     context: &FetchContext,
 ) {
     if let Some(ref mut ch) = *done_chan {
-        let mut devtools_body = context.devtools_chan.as_ref().map(|_| Vec::new());
+        #[cfg(feature = "devtools")]
+        let mut devtools_body = context
+            .devtools_chan
+            .as_ref()
+            .map(|_| DevtoolsBodyBuffer::default());
         loop {
             match ch.1.recv().await {
-                Some(Data::Payload(vec)) => {
-                    if let Some(body) = devtools_body.as_mut() {
-                        body.extend(&vec);
+                Some(Data::ContentLength(length)) => {
+                    target.process_response_length_hint(request, length);
+                },
+                Some(Data::Payload(bytes, backpressure_guard)) => {
+                    if let Some(guard) = backpressure_guard &&
+                        target.accept_backpressure()
+                    {
+                        guard.disarm();
                     }
-                    target.process_response_chunk(request, vec);
+                    #[cfg(feature = "devtools")]
+                    if let Some(body) = devtools_body.as_mut() {
+                        body.append_chunk(&bytes);
+                    }
+                    target.process_response_chunk(request, bytes);
                 },
                 Some(Data::Error(network_error)) => {
                     if network_error == NetworkError::DecompressionError {
@@ -903,14 +958,19 @@ async fn wait_for_response(
                     break;
                 },
                 Some(Data::Done) => {
-                    send_response_to_devtools(request, context, response, devtools_body);
+                    #[cfg(feature = "devtools")]
+                    let devtools_response_body =
+                        devtools_body.map(DevtoolsBodyBuffer::into_response_body);
+                    #[cfg(feature = "devtools")]
+                    send_response_to_devtools(request, context, response, devtools_response_body);
                     break;
                 },
                 Some(Data::Cancelled) => {
                     response.aborted.store(true, Ordering::Release);
                     break;
                 },
-                _ => {
+
+                None => {
                     panic!("fetch worker should always send Done before terminating");
                 },
             }
@@ -921,11 +981,22 @@ async fn wait_for_response(
                 // in case there was no channel to wait for, the body was
                 // obtained synchronously via scheme_fetch for data/file/about/etc
                 // We should still send the body across as a chunk
-                target.process_response_chunk(request, vec.clone());
+                target.process_response_chunk(request, Bytes::copy_from_slice(vec));
+                #[cfg(feature = "devtools")]
                 if context.devtools_chan.is_some() {
                     // Now that we've replayed the entire cached body,
                     // notify the DevTools server with the full Response.
-                    send_response_to_devtools(request, context, response, Some(vec.clone()));
+                    let (data, truncated, content_size) = body_for_devtools(vec);
+                    send_response_to_devtools(
+                        request,
+                        context,
+                        response,
+                        Some(devtools_traits::HttpResponseBody {
+                            data: Bytes::from(data),
+                            truncated,
+                            content_size,
+                        }),
+                    );
                 }
             },
             ResponseBody::Done(_) | ResponseBody::Empty => {},
@@ -947,10 +1018,10 @@ impl RangeRequestBounds {
     pub fn get_final(&self, len: Option<u64>) -> Result<RelativePos, &'static str> {
         match self {
             RangeRequestBounds::Final(pos) => {
-                if let Some(len) = len {
-                    if pos.start <= len as i64 {
-                        return Ok(*pos);
-                    }
+                if let Some(len) = len &&
+                    pos.start <= len as i64
+                {
+                    return Ok(*pos);
                 }
                 Err("Tried to process RangeRequestBounds::Final without len")
             },
@@ -981,7 +1052,8 @@ fn create_about_memory(url: ServoUrl, timing_type: ResourceTimingType) -> Respon
     response
         .headers
         .typed_insert(ContentType::from(mime::TEXT_HTML_UTF_8));
-    *response.body.lock() = ResponseBody::Done(resources::read_bytes(Resource::AboutMemoryHTML));
+    *response.body.lock() =
+        ResponseBody::Done(resources::read_bytes(Resource::AboutMemoryHTML).into_vec());
     response.status = HttpStatus::default();
     response
 }
@@ -1051,7 +1123,6 @@ fn handle_allowcert_request(request: &mut Request, context: &FetchContext) -> io
 /// [Scheme fetch](https://fetch.spec.whatwg.org#scheme-fetch)
 async fn scheme_fetch(
     fetch_params: &mut FetchParams,
-    cache: &mut CorsCache,
     target: Target<'_>,
     done_chan: &mut DoneChannel,
     context: &FetchContext,
@@ -1081,7 +1152,6 @@ async fn scheme_fetch(
         "http" | "https" => {
             http_fetch(
                 fetch_params,
-                cache,
                 false,
                 false,
                 false,
@@ -1155,7 +1225,7 @@ pub fn should_be_blocked_due_to_nosniff(
         Some(ref mime_type) if destination.is_script_like() => !is_javascript_mime_type(mime_type),
         // Step 5
         Some(ref mime_type) if destination == Destination::Style => {
-            mime_type.type_() != mime::TEXT && mime_type.subtype() != mime::CSS
+            mime_type.type_() != mime::TEXT || mime_type.subtype() != mime::CSS
         },
 
         None if destination == Destination::Style || destination.is_script_like() => true,
@@ -1274,12 +1344,12 @@ pub fn should_response_be_blocked_as_mixed_content(
 
 /// <https://fetch.spec.whatwg.org/#bad-port>
 fn is_bad_port(port: u16) -> bool {
-    static BAD_PORTS: [u16; 78] = [
-        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
-        102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389,
-        427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636,
-        993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
-        6668, 6669, 6697, 10080,
+    static BAD_PORTS: [u16; 83] = [
+        0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
+        101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179,
+        389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601,
+        636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+        6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
     ];
 
     BAD_PORTS.binary_search(&port).is_ok()
@@ -1315,8 +1385,25 @@ fn should_upgrade_request_to_potentially_trustworthy(
             return true;
         }
 
-        // Step 2.4
-        // TODO : check for insecure navigation set after its implemention
+        // Step 2.3  Let tuple be a tuple of request’s URL's host and port.
+        let tuple = match request.url().origin() {
+            ImmutableOrigin::Opaque(_) => None,
+            ImmutableOrigin::Tuple(_, host, port) => Some(UpgradeInsecureNavigations {
+                host: host.to_string(),
+                port,
+            }),
+        };
+
+        // Step 2.4 If tuple is contained in client's upgrade insecure navigations set,
+        // then skip the remaining substeps, and continue upgrading request.
+        if let Some(tuple) = tuple &&
+            request
+                .client
+                .as_ref()
+                .is_some_and(|client| client.upgrade_insecure_navigations_set.contains(&tuple))
+        {
+            return true;
+        }
 
         // Step 2.5 Return without further modifying request
         false
@@ -1362,19 +1449,25 @@ pub enum MixedSecurityProhibited {
 
 /// <https://w3c.github.io/webappsec-mixed-content/#categorize-settings-object>
 fn do_settings_prohibit_mixed_security_contexts(request: &Request) -> MixedSecurityProhibited {
-    if let Origin::Origin(ref origin) = request.origin {
-        // Step 1. If settings’ origin is a potentially trustworthy origin,
-        // then return "Prohibits Mixed Security Contexts".
-        // NOTE: Workers created from a data: url are secure if they were created from secure contexts
-        if origin.is_potentially_trustworthy() || origin.is_for_data_worker_from_secure_context() {
-            return MixedSecurityProhibited::Prohibited;
-        }
+    let Some(ref client) = request.client else {
+        return MixedSecurityProhibited::NotProhibited;
+    };
+
+    let Origin::Origin(ref origin) = client.origin else {
+        unreachable!("Settings' origin is never a \"client\"");
+    };
+
+    // Step 1. If settings’ origin is a potentially trustworthy origin,
+    // then return "Prohibits Mixed Security Contexts".
+    // NOTE: Workers created from a data: url are secure if they were created from secure contexts
+    if origin.is_potentially_trustworthy() || origin.is_for_data_worker_from_secure_context() {
+        return MixedSecurityProhibited::Prohibited;
     }
 
     // Step 2.2. For each navigable navigable in document’s ancestor navigables:
     // Step 2.2.1. If navigable’s active document's origin is a potentially trustworthy origin,
     // then return "Prohibits Mixed Security Contexts".
-    if request.has_trustworthy_ancestor_origin {
+    if client.has_trustworthy_ancestor_origin {
         return MixedSecurityProhibited::Prohibited;
     }
 

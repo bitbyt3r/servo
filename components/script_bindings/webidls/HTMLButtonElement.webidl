@@ -9,10 +9,8 @@ interface HTMLButtonElement : HTMLElement {
 
   [CEReactions]
   attribute DOMString command;
-  // [CEReactions]
-  // attribute Element? commandForElement;
-  // [CEReactions]
-  //         attribute boolean autofocus;
+  [CEReactions]
+  attribute Element? commandForElement;
   [CEReactions]
            attribute boolean disabled;
   readonly attribute HTMLFormElement? form;
@@ -43,3 +41,4 @@ interface HTMLButtonElement : HTMLElement {
 
   readonly attribute NodeList labels;
 };
+HTMLButtonElement includes PopoverTargetAttributes;
