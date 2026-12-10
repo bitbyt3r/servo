@@ -383,6 +383,7 @@ struct PlayerInner {
     /// Set at the end of the stream, cleared by a seek or a play.
     eos: Arc<AtomicBool>,
     /// Where the player's samples are presented.
+    #[ignore_malloc_size_of = "shared with the sample callbacks"]
     alignment: Arc<Alignment>,
 }
 
