@@ -90,6 +90,16 @@ pub fn presentation_phase(period_ns: u64) -> u64 {
 /// prerolled on an old base time): it is left alone and starts no run.
 const NEAR_GRID_NS: u64 = 1_000_000_000;
 
+/// How much earlier a looping player's samples are handed over. A loop
+/// seeks back to the start when the sinks see the end of the stream, and the
+/// seek, the fetch from the start and the preroll of the first frame take
+/// longer than the presentation lead (50 to 66 ms against 40 ms for a
+/// 960x540 H.264 file on an Arc A580): the first frame of the next pass came
+/// a cycle or two after the pass's end, and the last frame was held. The
+/// painter's queue of timed frames keeps 8 frames, so the lead and this
+/// together must stay under 8 cycles (133 ms at 60 fps).
+const LOOP_LEAD: Duration = Duration::from_millis(60);
+
 /// How long the audio of a new run waits for the video to place the run.
 const AUDIO_WAITS_FOR_VIDEO: Duration = Duration::from_millis(20);
 
@@ -134,6 +144,9 @@ struct Alignment {
     placed: Condvar,
     /// The shift of the newest run, for the sinks' `ts-offset`.
     shift: AtomicI64,
+    /// How much earlier than the presentation lead a looping player's sinks
+    /// hand samples over (see [`Alignment::set_looping`]).
+    loop_lead: AtomicU64,
     sinks: Mutex<Vec<glib::WeakRef<gstreamer::Element>>>,
     /// The element is playing (not paused): a frame prerolled now, after a
     /// seek while playing, comes again as the run's first sample, on the
@@ -230,7 +243,18 @@ impl Alignment {
     }
 
     fn offset(&self) -> i64 {
-        presentation_offset() + self.shift.load(Ordering::Relaxed)
+        presentation_offset() - self.loop_lead.load(Ordering::Relaxed) as i64 +
+            self.shift.load(Ordering::Relaxed)
+    }
+
+    /// A looping player hands its samples over [`LOOP_LEAD`] earlier still,
+    /// so the end of the stream, and the seek back to the start that it
+    /// starts, comes that much earlier against the pass's end.
+    fn set_looping(&self, looping: bool) {
+        let lead = if looping { LOOP_LEAD.as_nanos() as u64 } else { 0 };
+        if self.loop_lead.swap(lead, Ordering::Relaxed) != lead {
+            self.set_offsets(self.shift.load(Ordering::Relaxed));
+        }
     }
 
     /// The sinks hand samples over the presentation lead before their
@@ -546,6 +570,11 @@ impl PlayerInner {
         }
         self.player
             .seek(gstreamer::ClockTime::from_nseconds(time as u64) + origin);
+        Ok(())
+    }
+
+    pub fn set_looping(&mut self, looping: bool) -> Result<(), PlayerError> {
+        self.alignment.set_looping(looping);
         Ok(())
     }
 
@@ -1471,6 +1500,7 @@ impl Player for GStreamerPlayer {
     inner_player_proxy!(push_data, data, Vec<u8>);
     inner_player_proxy!(seek, time, f64);
     inner_player_proxy!(set_volume, volume, f64);
+    inner_player_proxy!(set_looping, looping, bool);
     inner_player_proxy_getter!(volume, f64, DEFAULT_VOLUME);
     inner_player_proxy_getter!(buffered, Vec<Range<f64>>, DEFAULT_TIME_RANGES);
     inner_player_proxy_getter!(seekable, Vec<Range<f64>>, DEFAULT_TIME_RANGES);
