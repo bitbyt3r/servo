@@ -139,4 +139,9 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn position(&self) -> Option<f64> {
         None
     }
+    /// The element loops (its `loop` attribute): the backend may prepare
+    /// for the seek back to the start that ends each pass.
+    fn set_looping(&self, _looping: bool) -> Result<(), PlayerError> {
+        Ok(())
+    }
 }

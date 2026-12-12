@@ -2326,6 +2326,10 @@ impl HTMLMediaElement {
                 warn!("Could not set download buffering: {error:?}");
             }
 
+            if let Err(error) = player_guard.set_looping(self.Loop()) {
+                warn!("Could not set looping: {error:?}");
+            }
+
             if let Err(error) = player_guard.set_mute(self.is_muted()) {
                 warn!("Could not set mute state: {error:?}");
             }
@@ -3753,6 +3757,12 @@ impl VirtualMethods for HTMLMediaElement {
                 }
             },
             local_name!("autoplay") | local_name!("loop") => {
+                if attr.local_name() == &local_name!("loop") &&
+                    let Some(player) = self.player.borrow().as_ref() &&
+                    let Err(error) = player.lock().unwrap().set_looping(self.Loop())
+                {
+                    warn!("Could not set looping: {error:?}");
+                }
                 self.update_keep_alive();
             },
             local_name!("controls") => {
